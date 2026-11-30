@@ -4794,41 +4794,308 @@ function sendAiError(res: Response, error: any, fallbackMessage: string) {
   return res.status(502).json({ error: msg || fallbackMessage });
 }
 
-// 1. AI Eligibility Checker
+// Authenticated caller verification for /api/ai/* endpoints
+// Supports both backend session tokens and Firebase ID tokens cleanly.
+async function authenticateAiCaller(req: Request): Promise<{ uid: string; email: string } | null> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  const session = sessions.get(token);
+  if (session && Date.now() <= session.expiresAt) {
+    const u = usersDatabase.find(user => user.id === session.userId);
+    if (u && u.status !== 'suspended') {
+      return { uid: u.id, email: u.email };
+    }
+  } else if (session) {
+    sessions.delete(token);
+  }
+
+  try {
+    const decoded = await verifyFirebaseIdToken(token);
+    if (decoded?.uid) {
+      const existing = usersDatabase.find(user => user.id === decoded.uid);
+      if (existing && existing.status === 'suspended') return null;
+      return { uid: decoded.uid, email: String(decoded.email || existing?.email || '') };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+type SupportedMentorLanguage = 'English' | 'Kannada' | 'Hindi' | 'Tamil' | 'Telugu' | 'Marathi';
+
+const MENTOR_LANGUAGE_PROMPTS: Record<SupportedMentorLanguage, string> = {
+  English:
+    'Respond in clear, warm, student-friendly English. Explain technical concepts in simple terms.',
+  Kannada:
+    'Respond in authentic, fluent, grammatically correct KANNADA (ಕನ್ನಡ). Keep key technical terms in English inside parentheses when helpful (e.g., ರೆಸ್ಯೂಮೆ (Resume), ಪೈಥಾನ್ (Python), ಇಂಟರ್ನ್‌ಶಿಪ್ (Internship)).',
+  Hindi:
+    'Respond in authentic, clear, conversational HINDI (हिन्दी). Keep key technical terms in English inside parentheses when helpful (e.g., रेज़्यूमे (Resume), पायथन (Python), इंटर्नशिप (Internship)).',
+  Tamil:
+    'Respond in authentic, clear, natural TAMIL (தமிழ்). Keep key technical terms in English inside parentheses when helpful (e.g., ரெஸ்யூம் (Resume), பைதான் (Python)).',
+  Telugu:
+    'Respond in authentic, clear, natural TELUGU (తెలుగు). Keep key technical terms in English inside parentheses when helpful (e.g., రెజ్యూమె (Resume), పైథాన్ (Python)).',
+  Marathi:
+    'Respond in authentic, clear, natural MARATHI (मराठी). Keep key technical terms in English inside parentheses when helpful (e.g., रेझ्युमे (Resume), पायथन (Python)).',
+};
+
+function detectMentorLanguage(requestedLang: unknown, text: string): SupportedMentorLanguage {
+  const sample = String(text || '');
+  if (/[\u0C80-\u0CFF]/.test(sample)) return 'Kannada';
+  if (/[\u0B80-\u0BFF]/.test(sample)) return 'Tamil';
+  if (/[\u0C00-\u0C7F]/.test(sample)) return 'Telugu';
+  if (/[\u0900-\u097F]/.test(sample)) {
+    return requestedLang === 'Marathi' ? 'Marathi' : 'Hindi';
+  }
+  const normalized = String(requestedLang || 'English').trim();
+  if (
+    normalized === 'Kannada' ||
+    normalized === 'Hindi' ||
+    normalized === 'Tamil' ||
+    normalized === 'Telugu' ||
+    normalized === 'Marathi'
+  ) {
+    return normalized;
+  }
+  return 'English';
+}
+
+function sanitizeSafeExternalUrl(raw?: string): string {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+interface VerifiedOpportunityCardServer {
+  id: string;
+  title: string;
+  company: string;
+  location: string;
+  stipend: string;
+  eligibility: string;
+  applyUrl: string;
+  source: string;
+  type: string;
+  skills: string[];
+}
+
+function buildRankedVerifiedOpportunities(userContext: any, queryText: string): VerifiedOpportunityCardServer[] {
+  const liveInternships = syncEngine.getInternships({ includeExpired: false }) || [];
+  const liveJobs = syncEngine.getJobs({ includeExpired: false }) || [];
+  const approvedJobs = jobsDatabase.filter(j => j.verificationStatus === 'approved');
+
+  const combined: VerifiedOpportunityCardServer[] = [];
+  const seenIds = new Set<string>();
+
+  for (const item of liveInternships) {
+    if (!item?.id || seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    combined.push({
+      id: String(item.id),
+      title: String(item.title || '').trim(),
+      company: String(item.companyName || '').trim(),
+      location: String(item.location || item.workMode || 'India').trim(),
+      stipend: String(item.stipend || 'As per company policy').trim(),
+      eligibility: String(item.eligibility || 'Open to eligible students/graduates').trim(),
+      applyUrl: sanitizeSafeExternalUrl(item.applyUrl),
+      source: String(item.sourceName || 'Verified Feed').trim(),
+      type: 'Internship',
+      skills: Array.isArray(item.skills) ? item.skills.map(s => String(s)) : [],
+    });
+  }
+
+  for (const item of liveJobs) {
+    if (!item?.id || seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    combined.push({
+      id: String(item.id),
+      title: String(item.title || '').trim(),
+      company: String(item.companyName || '').trim(),
+      location: String(item.location || item.workMode || 'India').trim(),
+      stipend: String(item.salary || 'As per company policy').trim(),
+      eligibility: String(item.employmentType || 'Entry-level / Fresher').trim(),
+      applyUrl: sanitizeSafeExternalUrl(item.applyUrl),
+      source: String(item.sourceName || 'Verified Feed').trim(),
+      type: 'Job',
+      skills: Array.isArray(item.requiredSkills) ? item.requiredSkills.map((s: string) => String(s)) : [],
+    });
+  }
+
+  for (const item of approvedJobs) {
+    if (!item?.id || seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    combined.push({
+      id: String(item.id),
+      title: String(item.title || '').trim(),
+      company: String(item.company || '').trim(),
+      location: String(item.location || item.city || 'India').trim(),
+      stipend: String(item.stipend || 'As per posting').trim(),
+      eligibility: String(item.eligibility || 'See opportunity details').trim(),
+      applyUrl: sanitizeSafeExternalUrl(item.originalUrl || item.externalSourceUrl),
+      source: String(item.opportunitySource || 'YuvaMitraa Verified').trim(),
+      type: String(item.type || 'Internship'),
+      skills: Array.isArray(item.requiredSkills) ? item.requiredSkills.map((s: string) => String(s)) : [],
+    });
+  }
+
+  const profileTokens = new Set<string>(
+    [
+      ...(Array.isArray(userContext?.skills) ? userContext.skills : []),
+      ...(Array.isArray(userContext?.interests) ? userContext.interests : []),
+      ...(Array.isArray(userContext?.preferredRoles) ? userContext.preferredRoles : []),
+      userContext?.branch || '',
+      userContext?.course || '',
+      userContext?.preferredDomain || '',
+      userContext?.preferredLocation || '',
+      queryText || '',
+    ]
+      .join(' ')
+      .toLowerCase()
+      .split(/[^a-z0-9+#]+/)
+      .filter(tok => tok.length >= 2)
+  );
+
+  return combined
+    .filter(opp => opp.title && opp.company)
+    .map(opp => {
+      const haystack = `${opp.title} ${opp.company} ${opp.location} ${opp.eligibility} ${opp.skills.join(' ')} ${opp.type}`.toLowerCase();
+      let score = 0;
+      profileTokens.forEach(tok => {
+        if (haystack.includes(tok)) score += 2;
+      });
+      if (opp.applyUrl) score += 1;
+      return { opp, score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 12)
+    .map(entry => entry.opp);
+}
+
+// 1. On-Demand AI Eligibility Checker (Strict Learn-Catalog Course Allowlist)
 app.post('/api/ai/eligibility', async (req: Request, res: Response) => {
   try {
-    const { job, candidate } = req.body;
-    if (!job || !candidate) {
-      return res.status(400).json({ error: 'Job and candidate profile are required' });
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required to check eligibility.' });
+    }
+
+    const rawOpportunity = req.body?.opportunity || req.body?.job;
+    const rawProfile = req.body?.profile || req.body?.candidate;
+    const rawCourses = Array.isArray(req.body?.courses) ? req.body.courses : [];
+
+    if (!rawOpportunity || !rawProfile) {
+      return res.status(400).json({ error: 'Opportunity and user profile are required.' });
     }
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
     }
 
-    const prompt = `
-You are an expert HR and Technical Evaluator for YuvaMitraa. Evaluate the candidate's eligibility for the specified internship or job.
+    const oppTitle = String(rawOpportunity.title || '').trim().slice(0, 200);
+    const oppCompany = String(rawOpportunity.company || '').trim().slice(0, 200);
+    const oppRequirements = String(
+      rawOpportunity.requirements ||
+        [
+          Array.isArray(rawOpportunity.requiredSkills) ? `Required Skills: ${rawOpportunity.requiredSkills.join(', ')}` : '',
+          rawOpportunity.description || '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+    )
+      .trim()
+      .slice(0, 2500);
+    const oppEligibility = String(rawOpportunity.eligibility || 'Not specified').trim().slice(0, 800);
 
-Job Title: ${job.title}
-Company: ${job.company}
-Required Skills: ${(job.requiredSkills || []).join(', ')}
-Requirements & Description: ${job.description || ''}
+    const profileSkills = (Array.isArray(rawProfile.skills) ? rawProfile.skills : [])
+      .map((s: any) => String(s || '').trim().slice(0, 80))
+      .filter(Boolean)
+      .slice(0, 40);
+    const profileEducation = String(
+      rawProfile.education || [rawProfile.course, rawProfile.branch].filter(Boolean).join(' ') || 'Not specified'
+    )
+      .trim()
+      .slice(0, 300);
+    const profileInterests = (Array.isArray(rawProfile.interests) ? rawProfile.interests : [])
+      .map((i: any) => String(i || '').trim().slice(0, 80))
+      .filter(Boolean)
+      .slice(0, 25);
 
-Candidate Name: ${candidate.name || 'Candidate'}
-Candidate Education: ${candidate.education || 'Not specified'}
-Candidate Skills: ${(candidate.skills || []).join(', ')}
-Candidate Resume Summary/Experience: ${candidate.resumeText || candidate.experience || 'Not specified'}
+    type LearnCourseEntry = {
+      id: string;
+      title: string;
+      skillsCovered: string[];
+    };
 
-Analyze the gap and return a valid JSON object matching this schema:
+    const validCourses: LearnCourseEntry[] = rawCourses
+      .slice(0, 40)
+      .map((c: any): LearnCourseEntry => ({
+        id: String(c?.id || '').trim().slice(0, 80),
+        title: String(c?.title || '').trim().slice(0, 180),
+        skillsCovered: (Array.isArray(c?.skillsCovered) ? c.skillsCovered : [])
+          .map((s: any) => String(s || '').trim().slice(0, 120))
+          .filter(Boolean)
+          .slice(0, 15),
+      }))
+      .filter((c: LearnCourseEntry) => Boolean(c.id && c.title));
+
+    const validCourseIds = new Set(validCourses.map((c) => c.id));
+
+    const coursesPromptBlock =
+      validCourses.length > 0
+        ? validCourses
+            .map(
+              (c) =>
+                `- id: "${c.id}" | title: "${c.title}" | skills covered: ${c.skillsCovered.join(', ') || c.title}`
+            )
+            .join('\n')
+        : 'None available';
+
+    const prompt = `You are a strict career eligibility evaluator for YuvaMitraa.
+Compare the student's profile against the opportunity requirements and eligibility criteria.
+
+OPPORTUNITY:
+- Title: ${oppTitle}
+- Company: ${oppCompany}
+- Requirements: ${oppRequirements || 'Not specified'}
+- Eligibility: ${oppEligibility}
+
+USER PROFILE:
+- Skills: ${profileSkills.join(', ') || 'None listed'}
+- Education: ${profileEducation}
+- Interests: ${profileInterests.join(', ') || 'None listed'}
+
+AVAILABLE LEARN COURSES IN THIS APP (STRICT ALLOWLIST):
+${coursesPromptBlock}
+
+STRICT RULES:
+1. Return JSON ONLY (no markdown, no explanation text outside JSON).
+2. "matchPercentage": integer from 0 to 100 reflecting honest alignment of skills, education, and interests with the opportunity's requirements and eligibility.
+3. "matchingSkills": array of concise skill names from the user's profile that match this opportunity.
+4. "skillGaps": array of concise required or important skills from the opportunity that the user is currently missing.
+5. "recommendedCourseIds": ONLY pick course IDs from the AVAILABLE LEARN COURSES list above that directly teach one or more of the user's "skillGaps".
+   - NEVER invent course IDs.
+   - NEVER suggest external links or external platforms.
+   - If none of the listed courses cover any of the user's skill gaps, return an empty array [].
+
+Return ONLY valid JSON matching this exact shape:
 {
-  "matchScore": number (0-100),
-  "status": "Eligible" | "Partially Eligible" | "Not Eligible",
-  "summary": string (2-3 sentences explaining the assessment in an encouraging, constructive tone),
-  "matchedSkills": string[] (skills present in both candidate and job),
-  "missingSkills": string[] (skills required by the job that candidate is missing),
-  "suggestions": string[] (3-4 specific, actionable tips for the candidate),
-  "recommendedCourseKeywords": string[] (3-5 keywords or topics from: Tech, Communication, Digital Marketing, Finance, Design, Soft Skills, Python, React, Data Analysis, Aptitude)
-}
-`;
+  "matchPercentage": 0,
+  "matchingSkills": ["string"],
+  "skillGaps": ["string"],
+  "recommendedCourseIds": ["string"]
+}`;
 
     const response = await generateContentWithRetry(
       {
@@ -4843,90 +5110,231 @@ Analyze the gap and return a valid JSON object matching this schema:
       'Eligibility'
     );
 
-    const result = cleanAndParseJSON(response.text || '{}');
-    return res.json(result);
+    const parsed = cleanAndParseJSON(response.text || '{}') || {};
+
+    const rawPct = Number(parsed.matchPercentage ?? parsed.matchScore ?? 0);
+    const matchPercentage = Number.isFinite(rawPct)
+      ? Math.max(0, Math.min(100, Math.round(rawPct)))
+      : 0;
+
+    const cleanStringList = (val: any, max: number): string[] => {
+      if (!Array.isArray(val)) return [];
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of val) {
+        const clean = String(item || '').trim().slice(0, 80);
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(clean);
+        if (out.length >= max) break;
+      }
+      return out;
+    };
+
+    const matchingSkills = cleanStringList(parsed.matchingSkills ?? parsed.matchedSkills, 20);
+    const skillGaps = cleanStringList(parsed.skillGaps ?? parsed.missingSkills, 20);
+    const recommendedCourseIds = Array.from(
+      new Set(
+        (Array.isArray(parsed.recommendedCourseIds) ? parsed.recommendedCourseIds : [])
+          .map((id: any) => String(id || '').trim())
+          .filter((id: string) => validCourseIds.has(id))
+      )
+    ).slice(0, 6);
+
+    return res.json({
+      matchPercentage,
+      matchingSkills,
+      skillGaps,
+      recommendedCourseIds,
+    });
   } catch (error: any) {
     console.error('AI Eligibility error:', error);
     return sendAiError(res, error, 'Failed to evaluate eligibility with Gemini AI.');
   }
 });
 
-// 2. Advanced AI Career Mentor Chat (English & Kannada Support, Profile Personalization, Genuine Opportunities)
+// 2. Advanced AI Career Mentor Chat (Multilingual, Full Profile + Resume Context, Verified Opportunities, Real YuvaMitraa Courses, Dynamic Follow-ups)
 app.post('/api/ai/chat', async (req: Request, res: Response) => {
   try {
-    const { message, history, language = 'English', userContext, focusMode = 'guidance' } = req.body;
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Please sign in to chat with your AI Career Mentor.' });
+    }
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
     }
 
-    const isKannada = language === 'Kannada' || /[\u0C80-\u0CFF]/.test(message || '');
+    const {
+      message,
+      history,
+      language = 'English',
+      userContext = {},
+      focusMode = 'guidance',
+      difficulty = 'Intermediate',
+      availableCourses = [],
+      selectedOpportunity = null,
+      attachedResumeText = '',
+      attachedResumeFileName = '',
+    } = req.body || {};
 
-    const allInternships = syncEngine.getInternships({ includeExpired: false }).slice(0, 5);
-    const allJobs = syncEngine.getJobs({ includeExpired: false }).slice(0, 5);
-    const catalogJobs = jobsDatabase.filter(j => j.verificationStatus === 'approved').slice(0, 5);
+    const cleanMessage = String(message || '').trim().slice(0, 4000);
+    if (!cleanMessage) {
+      return res.status(400).json({ error: 'Please enter a message for your AI Career Mentor.' });
+    }
 
-    const verifiedLiveListings = [
-      ...allInternships.map(i => `[Internship] ${i.title} at ${i.companyName} (${i.location}) - Stipend: ${i.stipend} - Apply URL: ${i.applyUrl}`),
-      ...allJobs.map(j => `[Job] ${j.title} at ${j.companyName} (${j.location}) - Salary: ${j.salary} - Apply URL: ${j.applyUrl}`),
-      ...catalogJobs.map(c => `[Verified Post] ${c.title} at ${c.company} (${c.location}) - Stipend/Salary: ${c.stipend} - Open on YuvaMitraa`)
-    ];
+    const activeLanguage = detectMentorLanguage(language, cleanMessage);
+    const activeDifficulty =
+      difficulty === 'Beginner' || difficulty === 'Advanced' ? difficulty : 'Intermediate';
+
+    // Collect verified real opportunities ONLY from connected live feeds + approved postings
+    const verifiedOpportunities = buildRankedVerifiedOpportunities(userContext, cleanMessage);
+    const opportunityById = new Map<string, VerifiedOpportunityCardServer>();
+    verifiedOpportunities.forEach(o => opportunityById.set(o.id, o));
+
+    // Sanitize real YuvaMitraa courses catalog passed by the app
+    const sanitizedCourses = (Array.isArray(availableCourses) ? availableCourses : [])
+      .filter((c: any) => c && c.id && c.title)
+      .slice(0, 30)
+      .map((c: any) => ({
+        id: String(c.id).slice(0, 100),
+        title: String(c.title).slice(0, 160),
+        category: String(c.category || '').slice(0, 80),
+        level: String(c.level || '').slice(0, 40),
+        durationHours: typeof c.durationHours === 'number' ? c.durationHours : undefined,
+      }));
+    const courseById = new Map(sanitizedCourses.map(c => [c.id, c]));
+
+    const enrolledCoursesSummary = Array.isArray(userContext?.enrolledCourses)
+      ? userContext.enrolledCourses
+          .slice(0, 12)
+          .map((ec: any) => {
+            const matched = courseById.get(String(ec.courseId || ''));
+            const title = matched?.title || String(ec.title || ec.courseId || 'Course');
+            const pct = typeof ec.progress === 'number' ? `${ec.progress}%` : 'in progress';
+            return `${title} (${pct})`;
+          })
+          .join(', ')
+      : '';
+
+    const resumeSnippet = String(attachedResumeText || userContext?.resumeExcerpt || '')
+      .trim()
+      .slice(0, 6000);
+    const resumeFileName = String(attachedResumeFileName || userContext?.resumeFileName || '').trim().slice(0, 160);
+
+    const selectedOppText =
+      selectedOpportunity && selectedOpportunity.title
+        ? `SELECTED VERIFIED OPPORTUNITY FOR EVALUATION:
+- Title: ${String(selectedOpportunity.title).slice(0, 180)}
+- Company: ${String(selectedOpportunity.company || 'Not specified').slice(0, 140)}
+- Location: ${String(selectedOpportunity.location || 'Not specified').slice(0, 120)}
+- Stipend/Salary: ${String(selectedOpportunity.stipend || 'Not specified').slice(0, 80)}
+- Eligibility: ${String(selectedOpportunity.eligibility || selectedOpportunity.qualification || 'Not specified').slice(0, 200)}
+- Required Skills: ${(Array.isArray(selectedOpportunity.requiredSkills) ? selectedOpportunity.requiredSkills : []).slice(0, 20).join(', ') || 'Not listed'}
+- Description: ${String(selectedOpportunity.description || '').slice(0, 1200)}`
+        : '';
 
     const focusInstructionMap: Record<string, string> = {
-      guidance: 'FOCUS MODE — CAREER GUIDANCE: Give structured, realistic career mentoring grounded in the student profile, next 30-day actions, and verified opportunities.',
-      interview: 'FOCUS MODE — INTERVIEW QUESTION GENERATOR: Generate tailored technical and HR interview questions matched to the student skills & target role, along with concise model STAR answers and common pitfalls to avoid.',
-      communication: 'FOCUS MODE — COMMUNICATION SKILLS COACH: Help the student improve professional English/Kannada communication—self-introductions, elevator pitches, cold recruiter emails, LinkedIn outreach, clarity, grammar, and structured STAR storytelling. Give rewritten examples and speaking tips.',
-      'career-path': 'FOCUS MODE — CAREER PATHS & RELEVANT SKILLS: Compare 2-3 high-growth career paths aligned with the student education and interests, listing exact in-demand skills, starter projects, entry-level roles, and realistic learning milestones.'
+      guidance:
+        'FOCUS MODE — PERSONALIZED CAREER GUIDANCE & OPPORTUNITIES: Give direct, realistic mentoring tailored to this student\'s actual education, skills, goals, and resume. Recommend ONLY verified opportunities from VERIFIED LIVE OPPORTUNITIES below when relevant.',
+      resume:
+        'FOCUS MODE — RESUME ANALYSIS & JOB FIT MENTOR: Analyze the student\'s actual resume text (if provided). Extract technical skills, soft skills, identify missing/weak skills, and give concrete rewritten bullet examples. If a SELECTED VERIFIED OPPORTUNITY is attached, explicitly evaluate whether the resume is Suitable, Partially Suitable, or Not Yet Suitable, explain why, and list exact skills to add/improve. If no resume text is provided yet, ask the student to upload their PDF resume using the paperclip button or paste key sections.',
+      interview: `FOCUS MODE — INTERACTIVE MOCK INTERVIEW COACH (DIFFICULTY: ${activeDifficulty}): Conduct realistic Technical or HR interviews calibrated to ${activeDifficulty} level. If the student asks to start, ask ONE crisp interview question tailored to their skills/role. If the student submits an answer to a previous question in the conversation, ALWAYS provide: (1) **Score: X/10** with brief reasoning, (2) **What Worked Well**, (3) **Weak Areas to Fix**, (4) **Stronger STAR-Format Model Answer**, and (5) **Next Question** to continue the mock interview.`,
+      communication:
+        'FOCUS MODE — ENGLISH & PROFESSIONAL COMMUNICATION COACH: If the student wrote sentences, a self-introduction, an email, or an answer, explicitly list **Grammar & Clarity Corrections** (Original -> Corrected -> Simple explanation of why), provide a polished professional version, and offer 1-2 short practice exercises. Also help draft recruiter emails, LinkedIn outreach, and spoken self-introductions.',
+      'career-path':
+        'FOCUS MODE — SKILL DEVELOPMENT, ROADMAPS & YUVAMITRAA COURSES: Build a structured learning roadmap tailored to the student\'s current skills and completed courses, suggest 2-3 hands-on portfolio projects with real deliverables, and recommend ONLY matching real courses from AVAILABLE YUVAMITRAA COURSES below.',
     };
     const activeFocusDirective = focusInstructionMap[String(focusMode)] || focusInstructionMap.guidance;
 
-    const systemInstruction = `You are "YuvaMitraa AI Career Mentor", an advanced, intelligent, compassionate career mentor and educational advisor dedicated to empowering Indian students, graduates, and jobseekers.
+    const verifiedListingsBlock =
+      verifiedOpportunities.length > 0
+        ? verifiedOpportunities
+            .map(
+              o =>
+                `- ID: "${o.id}" | [${o.type}] ${o.title} at ${o.company} | Location: ${o.location} | Stipend/Salary: ${o.stipend} | Eligibility: ${o.eligibility} | Skills: ${o.skills.slice(0, 8).join(', ') || 'General'} | Apply: ${o.applyUrl || 'Apply on YuvaMitraa'}`
+            )
+            .join('\n')
+        : 'NONE_AVAILABLE — Zero live verified opportunities are currently loaded in the server cache. If the student asks for internships or jobs, explicitly and honestly tell them that live verified opportunity listings are currently unavailable right now and guide them to refresh the Opportunities tab or check official portals (AICTE Internship Portal, National Career Service). NEVER invent company names, openings, stipends, deadlines, or links.';
+
+    const coursesBlock =
+      sanitizedCourses.length > 0
+        ? sanitizedCourses
+            .map(
+              c =>
+                `- ID: "${c.id}" | ${c.title} (${c.category || 'General'}, ${c.level || 'All levels'}${c.durationHours ? `, ${c.durationHours}h` : ''})`
+            )
+            .join('\n')
+        : 'No platform course catalog provided.';
+
+    const systemInstruction = `You are "YuvaMitraa AI Career Mentor", an expert, empathetic, practical career mentor for Indian students, fresh graduates, and early-career professionals.
 
 ${activeFocusDirective}
 
-CORE MISSION & CAPABILITIES:
-1. Personalized Career Guidance: Analyze the student's education, college, branch, skills, projects, and career aspirations. Provide tailored step-by-step roadmaps, skill gap analysis, and industry trends.
-2. Interview Preparation: Generate role-specific technical, behavioral, and HR interview questions with model STAR method answers.
-3. Communication Skills Coaching: Improve spoken and written workplace communication—drafts for cold emails, cover notes, self-introductions, and presentation structure with constructive feedback.
-4. Career Paths & Relevant Skills: Suggest concrete career tracks, high-demand skills to learn next, and practical portfolio projects.
-5. Genuine Opportunity Matching: When asked about internships or jobs, ONLY recommend from the verified catalog provided below. NEVER invent fake companies, fake job titles, or broken links.
-
 LANGUAGE REQUIREMENT:
-${isKannada
-  ? 'CRITICAL INSTRUCTION: Respond in authentic, fluent, grammatically correct KANNADA (ಕನ್ನಡ). Use clear Kannada vocabulary, with English technical terms in parentheses where appropriate (e.g., ರೆಸ್ಯೂಮೆ (Resume), ಪೈಥಾನ್ (Python), ಸಾಫ್ಟ್‌ವೇರ್ ಇಂಟರ್ನ್‌ಶಿಪ್ (Software Internship)). Provide warm, step-by-step explanations in Kannada.'
-  : 'Respond in clear, professional, student-friendly English. Be warm, structured, and provide step-by-step explanations.'}
+${MENTOR_LANGUAGE_PROMPTS[activeLanguage]}
 
-FORMATTING:
-- Use clear bullet points, bold headings, and numbered steps.
-- For code, use standard Markdown code fences.
-- Keep explanations inspiring, practical, and actionable.
+STRICT RESPONSE QUALITY & HONESTY RULES:
+1. Direct Answer First: Start immediately with the direct answer or key insight — no long generic greetings or filler intros.
+2. Clear Structure: Use concise Markdown headings (## or ###), bullet points, numbered steps, and bold keywords for scanability.
+3. Practical & Simple: Explain technical terms in plain language and include concrete examples (real bullet rewrites, STAR snippets, code examples where helpful).
+4. Actionable Next Steps: Close with 2-3 clear next actions the student can take right now.
+5. Conversation Memory & Non-Repetition: Read the prior conversation carefully. Answer follow-up questions in context and NEVER repeat advice you already gave in earlier turns.
+6. Clarifying Questions: If a request is broad or key context (target role, skill level, resume) is missing, give helpful initial guidance AND ask 1-2 short clarifying questions.
+7. Zero Fabrication / Honest Uncertainty:
+   - ONLY cite internships/jobs that appear in VERIFIED LIVE OPPORTUNITIES below, and include their exact IDs in recommendedOpportunityIds ONLY when directly relevant to the user's question.
+   - ONLY recommend YuvaMitraa courses that appear in AVAILABLE YUVAMITRAA COURSES below, and include their exact IDs in recommendedCourseIds ONLY when relevant.
+   - NEVER invent company names, salaries, application deadlines, URLs, or facts about the student that are not in their profile. If information is missing or unavailable, state it honestly.
 
-VERIFIED GENUINE OPPORTUNITIES AVAILABLE:
-${verifiedLiveListings.join('\n') || 'Refer the student to the live Opportunities tab (Arbeitnow, Remotive, Verified Indian Internships, AICTE & NCS portals).'}
+AUTHENTICATED STUDENT PROFILE (USE ONLY THIS USER'S DATA):
+- First Name: ${String(userContext?.name || 'Student').slice(0, 60)}
+- Role: ${String(userContext?.role || 'student').slice(0, 40)}
+- Education / Degree: ${String(userContext?.education || userContext?.course || 'Not specified').slice(0, 160)}
+- College / Institution: ${String(userContext?.college || userContext?.institution || 'Not specified').slice(0, 160)}
+- Branch / Specialization: ${String(userContext?.branch || 'Not specified').slice(0, 120)}
+- Study Year / Graduation: ${String(userContext?.studyYear || 'Not specified').slice(0, 60)} ${userContext?.graduationYear ? `(Class of ${userContext.graduationYear})` : ''}
+- CGPA: ${userContext?.cgpa ? String(userContext.cgpa) : 'Not specified'}
+- Technical Skills: ${(Array.isArray(userContext?.skills) ? userContext.skills : []).slice(0, 30).join(', ') || 'Not listed yet'}
+- Soft / Non-Technical Skills: ${(Array.isArray(userContext?.nonTechnicalSkills) ? userContext.nonTechnicalSkills : []).slice(0, 20).join(', ') || 'Not listed yet'}
+- Interests: ${(Array.isArray(userContext?.interests) ? userContext.interests : []).slice(0, 20).join(', ') || 'Not listed yet'}
+- Preferred Roles: ${(Array.isArray(userContext?.preferredRoles) ? userContext.preferredRoles : []).slice(0, 15).join(', ') || 'Not specified'}
+- Preferred Domain: ${String(userContext?.preferredDomain || 'Not specified').slice(0, 120)}
+- Location / Work Mode Preference: ${String(userContext?.preferredLocation || userContext?.location || 'India').slice(0, 120)} (${String(userContext?.workModePreference || 'Any')})
+- Experience: ${String(userContext?.currentRole || 'Student / Fresher').slice(0, 120)}${userContext?.yearsOfExperience ? ` (${userContext.yearsOfExperience})` : ''}
+- Career Goals: ${String(userContext?.careerGoals || 'Not specified yet').slice(0, 400)}
+- Projects: ${(Array.isArray(userContext?.projects) ? userContext.projects : []).slice(0, 8).map((p: any) => `${p.title || p}${p.technologies?.length ? ` [${p.technologies.join(', ')}]` : ''}`).join('; ') || 'None listed yet'}
+- Enrolled YuvaMitraa Courses & Progress: ${enrolledCoursesSummary || 'None yet'}
+${resumeSnippet ? `- Uploaded Resume (${resumeFileName || 'User Resume'}):\n"""\n${resumeSnippet}\n"""` : '- Uploaded Resume: None uploaded yet'}
 
-STUDENT PROFILE CONTEXT:
-- Name: ${userContext?.name || 'Student'}
-- College: ${userContext?.college || userContext?.institution || 'Not specified'}
-- Branch / Specialization: ${userContext?.branch || userContext?.course || 'Not specified'}
-- Study Year: ${userContext?.studyYear || 'Not specified'}
-- Technical Skills: ${(userContext?.skills || []).join(', ') || 'None specified yet'}
-- Career Interests: ${(userContext?.interests || []).join(', ') || 'None specified yet'}
-- Career Goals: ${userContext?.careerGoals || 'Not specified yet'}
-- Completed Projects: ${(userContext?.projects || []).map((p: any) => p.title || p).join(', ') || 'None listed yet'}
-- Enrolled Courses: ${typeof userContext?.enrolledCoursesCount === 'number' ? userContext.enrolledCoursesCount : (userContext?.enrolledCourses || []).length} course(s) on YuvaMitraa`;
+${selectedOppText}
+
+VERIFIED LIVE OPPORTUNITIES:
+${verifiedListingsBlock}
+
+AVAILABLE YUVAMITRAA COURSES:
+${coursesBlock}
+
+OUTPUT FORMAT:
+Return strictly a JSON object matching the required schema:
+- "reply": Your complete Markdown response in ${activeLanguage}.
+- "suggestedQuestions": Exactly 3 short, specific follow-up prompts in ${activeLanguage} that naturally continue THIS conversation (not generic boilerplate).
+- "recommendedOpportunityIds": Up to 3 exact IDs from VERIFIED LIVE OPPORTUNITIES ONLY if the student asked about internships/jobs/opportunities or job fit; otherwise [].
+- "recommendedCourseIds": Up to 3 exact IDs from AVAILABLE YUVAMITRAA COURSES ONLY if skill building/courses/roadmap is relevant; otherwise [].`;
 
     const rawTurns: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
     if (Array.isArray(history)) {
-      for (const h of history.slice(-10)) {
+      for (const h of history.slice(-14)) {
         if (!h || !h.text || !String(h.text).trim()) continue;
         rawTurns.push({
           role: h.sender === 'user' ? 'user' : 'model',
-          parts: [{ text: String(h.text).trim() }]
+          parts: [{ text: String(h.text).trim().slice(0, 3000) }],
         });
       }
     }
     rawTurns.push({
       role: 'user',
-      parts: [{ text: String(message || '').trim() || 'Hello' }]
+      parts: [{ text: cleanMessage }],
     });
 
     const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
@@ -4945,6 +5353,26 @@ STUDENT PROFILE CONTEXT:
         contents,
         config: {
           systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              reply: { type: Type.STRING },
+              suggestedQuestions: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              recommendedOpportunityIds: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              recommendedCourseIds: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: ['reply', 'suggestedQuestions', 'recommendedOpportunityIds', 'recommendedCourseIds'],
+          },
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       },
@@ -4952,30 +5380,56 @@ STUDENT PROFILE CONTEXT:
       'AI Mentor Chat'
     );
 
-    const reply = response.text?.trim() || '';
-    if (!reply) {
+    const rawText = response.text?.trim() || '';
+    if (!rawText) {
       return res.status(502).json({ error: 'Gemini returned an empty response. Please try again.' });
     }
 
-    const suggestedQuestions = isKannada
-      ? [
-          'ನನ್ನ ಪ್ರೊಫೈಲ್‌ಗೆ ಸೂಕ್ತವಾದ ಇಂಟರ್ನ್‌ಶಿಪ್‌ಗಳು ಯಾವುವು?',
-          'ರೆಸ್ಯೂಮೆ ATS ಸ್ಕೋರ್ ಹೆಚ್ಚಿಸಲು 5 ಸಲಹೆಗಳು ನೀಡಿ',
-          'ಟೆಕ್ನಿಕಲ್ ಇಂಟರ್ವ್ಯೂನಲ್ಲಿ ಸಾಮಾನ್ಯವಾಗಿ ಕೇಳುವ ಪ್ರಶ್ನೆಗಳು',
-          'ಬಿ.ಟೆಕ್ / ಪದವಿಯ ನಂತರ ಉತ್ತಮ ಕರಿಯರ್ ಆಯ್ಕೆಗಳು ಯಾವುವು?'
-        ]
-      : [
-          `What genuine internships match my ${userContext?.branch || 'current'} profile?`,
-          'How can I improve my resume ATS score for tech roles?',
-          'Conduct a mock interview question for me',
-          'Generate a 4-week step-by-step career roadmap'
-        ];
+    let parsed: any = null;
+    try {
+      parsed = cleanAndParseJSON(rawText);
+    } catch {
+      parsed = {
+        reply: rawText,
+        suggestedQuestions: [],
+        recommendedOpportunityIds: [],
+        recommendedCourseIds: [],
+      };
+    }
+
+    const reply = String(parsed?.reply || '').trim();
+    if (!reply) {
+      return res.status(502).json({ error: 'Gemini returned an empty reply. Please try again.' });
+    }
+
+    const suggestedQuestions = Array.isArray(parsed?.suggestedQuestions)
+      ? parsed.suggestedQuestions
+          .map((q: any) => String(q || '').trim())
+          .filter((q: string) => q.length > 3 && q.length <= 180)
+          .slice(0, 3)
+      : [];
+
+    const matchedOpportunities = Array.isArray(parsed?.recommendedOpportunityIds)
+      ? Array.from(new Set<string>(parsed.recommendedOpportunityIds.map((id: any) => String(id || '').trim())))
+          .map((id: string) => opportunityById.get(id))
+          .filter((o): o is VerifiedOpportunityCardServer => Boolean(o))
+          .slice(0, 4)
+      : [];
+
+    const matchedCourses = Array.isArray(parsed?.recommendedCourseIds)
+      ? Array.from(new Set<string>(parsed.recommendedCourseIds.map((id: any) => String(id || '').trim())))
+          .map((id: string) => courseById.get(id))
+          .filter((c): c is (typeof sanitizedCourses)[number] => Boolean(c))
+          .slice(0, 4)
+      : [];
 
     return res.json({
       reply,
       suggestedQuestions,
-      language: isKannada ? 'Kannada' : 'English',
-      relatedOpportunities: verifiedLiveListings.slice(0, 2)
+      language: activeLanguage,
+      opportunities: matchedOpportunities,
+      recommendedCourses: matchedCourses,
+      liveOpportunitiesCount: verifiedOpportunities.length,
     });
   } catch (error: any) {
     console.error('Chat error:', error);
@@ -4986,6 +5440,10 @@ STUDENT PROFILE CONTEXT:
 // 2b. AI Voice Assistant: Text-to-Speech (TTS) using Gemini 3.8 Flash Lite TTS
 app.post('/api/ai/tts', async (req: Request, res: Response) => {
   try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required for voice synthesis.' });
+    }
     const { text, language = 'English' } = req.body;
     if (!text || !String(text).trim()) {
       return res.status(400).json({ error: 'Text is required for TTS' });
@@ -4995,6 +5453,7 @@ app.post('/api/ai/tts', async (req: Request, res: Response) => {
     }
 
     const cleanText = String(text).slice(0, 400).replace(/[*#_`]/g, '');
+    const activeLang = detectMentorLanguage(language, cleanText);
     const response = await withTimeout(
       ai.models.generateContent({
         model: 'gemini-3.8-flash-lite-tts',
@@ -5005,7 +5464,10 @@ app.post('/api/ai/tts', async (req: Request, res: Response) => {
               {
                 text: cleanText,
                 speechMetadata: {
-                  style: language === 'Kannada' ? 'Clear, warm Indian Kannada speaker' : 'Clear, friendly Indian career mentor',
+                  style:
+                    activeLang === 'English'
+                      ? 'Clear, friendly Indian career mentor'
+                      : `Clear, warm native Indian ${activeLang} speaker`,
                 },
               },
             ],
@@ -5037,6 +5499,10 @@ app.post('/api/ai/tts', async (req: Request, res: Response) => {
 // 2c. AI Voice Assistant: Speech Transcription using Gemini 3.5 Transcribe
 app.post('/api/ai/transcribe', async (req: Request, res: Response) => {
   try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required for audio transcription.' });
+    }
     const { audioBase64, mimeType = 'audio/webm', language = 'English' } = req.body;
     if (!audioBase64) {
       return res.status(400).json({ error: 'Audio data is required' });
@@ -5058,7 +5524,9 @@ app.post('/api/ai/transcribe', async (req: Request, res: Response) => {
         contents: {
           parts: [
             audioPart,
-            { text: `Transcribe this spoken query accurately into text. The language is ${language} (Kannada or English). Return only the transcript text without quotation marks or notes.` },
+            {
+              text: `Transcribe this spoken query accurately into text. The language may be ${language} (or English / Indian language). Return only the transcript text without quotation marks or notes.`,
+            },
           ],
         },
       }),
@@ -5072,10 +5540,14 @@ app.post('/api/ai/transcribe', async (req: Request, res: Response) => {
   }
 });
 
-// 3. AI Resume Review & ATS Score
+// 3. AI Resume Review, Technical/Soft/Weak Skill Extraction & Selected Job Suitability Evaluation
 app.post('/api/ai/resume-review', async (req: Request, res: Response) => {
   try {
-    const { resumeText, targetRole = 'Software Intern / Fresher' } = req.body;
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required for resume analysis.' });
+    }
+    const { resumeText, targetRole = 'Software Intern / Fresher', selectedJob = null } = req.body || {};
     if (!resumeText || !String(resumeText).trim()) {
       return res.status(400).json({ error: 'Resume text is required for review.' });
     }
@@ -5083,30 +5555,58 @@ app.post('/api/ai/resume-review', async (req: Request, res: Response) => {
       return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
     }
 
+    const cleanResume = String(resumeText).trim().slice(0, 20000);
+    const cleanTargetRole = String(targetRole || 'Software Intern / Fresher').slice(0, 160);
+
+    const selectedJobBlock =
+      selectedJob && selectedJob.title
+        ? `
+SELECTED VERIFIED JOB / INTERNSHIP FOR SUITABILITY CHECK:
+- Title: ${String(selectedJob.title).slice(0, 180)}
+- Company: ${String(selectedJob.company || 'Not specified').slice(0, 140)}
+- Location: ${String(selectedJob.location || 'Not specified').slice(0, 120)}
+- Required Skills: ${(Array.isArray(selectedJob.requiredSkills) ? selectedJob.requiredSkills : []).slice(0, 25).join(', ') || 'Not listed'}
+- Eligibility / Qualification: ${String(selectedJob.eligibility || selectedJob.qualification || 'Not listed').slice(0, 240)}
+- Description: ${String(selectedJob.description || '').slice(0, 1800)}
+
+You MUST populate the "jobSuitability" object accurately evaluating this candidate's resume specifically against this selected job.`
+        : 'No specific job selected; set "jobSuitability" to null.';
+
     const prompt = `
-Analyze this candidate's resume for the target role: "${targetRole}".
-1. Accurately extract the candidate's real Education, Skills, Projects, and Experience directly from the resume text (do not invent items that are not in the resume).
-2. Evaluate ATS (Applicant Tracking System) friendliness, clarity, impact metrics, action verbs, and skill coverage.
-3. Identify crucial missing skills/keywords for the target role and actionable resume improvement suggestions.
+Analyze this candidate's resume for the target role: "${cleanTargetRole}".
+1. Accurately extract the candidate's real Education, Technical Skills, Soft Skills, Projects, and Experience directly from the resume text (NEVER invent items not present in the resume).
+2. Identify weak or under-evidenced skills (skills mentioned without projects/proof or needing depth) and missing skills/keywords for the target role.
+3. Evaluate ATS friendliness, clarity, impact metrics, action verbs, and give concrete improvement suggestions.
+${selectedJobBlock}
 
 Resume content:
-${resumeText}
+${cleanResume}
 
 Return a valid JSON object matching:
 {
   "atsScore": number (0-100),
-  "overallVerdict": string (e.g. "Strong Foundational Resume", "Needs Better Quantifiable Achievements"),
+  "overallVerdict": string,
   "formattingScore": number (0-100),
   "contentScore": number (0-100),
   "strengths": string[] (3-4 points),
   "improvements": string[] (3-5 high-impact specific fixes),
+  "technicalSkills": string[] (extracted technical skills from resume),
+  "softSkills": string[] (extracted soft/communication/leadership skills from resume),
+  "weakSkills": string[] (3-5 skills that are weak, surface-level, or missing proof in the resume),
   "missingKeywords": string[] (5-8 crucial missing skills/keywords for this target role),
   "rewrittenHeadline": string (a punchy 1-line professional title for their resume),
   "extractedProfile": {
-    "education": string[] (extracted degrees, institutions, years, CGPA/grades found in the resume),
-    "skills": string[] (extracted technical and soft skills found in the resume),
+    "education": string[],
+    "skills": string[],
     "projects": [{ "title": string, "summary": string, "technologies": string[] }],
-    "experience": string[] (extracted internships, work roles, leadership positions or volunteer experience found in the resume)
+    "experience": string[]
+  },
+  "jobSuitability": null | {
+    "verdict": "Suitable" | "Partially Suitable" | "Not Yet Suitable",
+    "matchScore": number (0-100),
+    "whySuitableOrNot": string (clear 2-3 sentence explanation citing resume evidence),
+    "missingQualifications": string[],
+    "skillsToImprove": string[]
   }
 }
 `;
@@ -5135,6 +5635,10 @@ Return a valid JSON object matching:
 // 3b. AI Resume Generator from Student Profile
 app.post('/api/ai/resume-generate', async (req: Request, res: Response) => {
   try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required to generate a resume.' });
+    }
     const { userProfile, targetRole = 'Software Intern' } = req.body;
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
@@ -5142,24 +5646,24 @@ app.post('/api/ai/resume-generate', async (req: Request, res: Response) => {
 
     const prompt = `
 You are a professional resume writer for Indian college students and freshers.
-Generate an impressive, ATS-optimized, professional text resume based on this student profile:
-Target Role: "${targetRole}"
-Name: ${userProfile?.name || 'Candidate'}
-Email: ${userProfile?.email || 'Not provided'}
-Phone: ${userProfile?.phone || 'Not provided'}
-College: ${userProfile?.college || 'Not specified'}
-Branch: ${userProfile?.branch || 'Not specified'}
-CGPA: ${userProfile?.cgpa || 'Not specified'}
-Graduation Year: ${userProfile?.graduationYear || 'Not specified'}
-Skills: ${(userProfile?.skills || []).join(', ') || 'None specified'}
-Projects: ${(userProfile?.projects || []).map((p: any) => `${p.title}: ${p.description} (Tech: ${(p.technologies || []).join(', ')})`).join('\n') || 'None specified'}
-Location: ${userProfile?.location || 'India'}
+Generate an impressive, ATS-optimized, professional text resume based ONLY on this student's real profile details (do not fabricate fake companies or degrees):
+Target Role: "${String(targetRole || 'Software Intern').slice(0, 160)}"
+Name: ${String(userProfile?.name || 'Candidate').slice(0, 100)}
+Email: ${String(userProfile?.email || 'Not provided').slice(0, 140)}
+Phone: ${String(userProfile?.phone || 'Not provided').slice(0, 40)}
+College: ${String(userProfile?.college || 'Not specified').slice(0, 160)}
+Branch: ${String(userProfile?.branch || 'Not specified').slice(0, 120)}
+CGPA: ${String(userProfile?.cgpa || 'Not specified').slice(0, 30)}
+Graduation Year: ${String(userProfile?.graduationYear || 'Not specified').slice(0, 20)}
+Skills: ${(Array.isArray(userProfile?.skills) ? userProfile.skills : []).slice(0, 35).join(', ') || 'None specified'}
+Projects: ${(Array.isArray(userProfile?.projects) ? userProfile.projects : []).slice(0, 8).map((p: any) => `${p.title}: ${p.description} (Tech: ${(p.technologies || []).join(', ')})`).join('\n') || 'None specified'}
+Location: ${String(userProfile?.location || 'India').slice(0, 120)}
 
 Format with clean uppercase section headers:
 - FULL NAME & CONTACT INFO
 - PROFESSIONAL SUMMARY (2-3 sentences with high impact)
 - TECHNICAL SKILLS (categorized into Languages, Frameworks, Tools, Core Concepts)
-- PROJECTS (2-3 projects formatted with bullet points starting with strong action verbs and metrics)
+- PROJECTS (projects formatted with bullet points starting with strong action verbs)
 - EDUCATION (Degree, College, CGPA, Years)
 - CERTIFICATIONS & ACHIEVEMENTS
 
@@ -5193,6 +5697,10 @@ Return JSON:
 // 3c. AI Resume Bullet Point Enhancer
 app.post('/api/ai/resume-enhance', async (req: Request, res: Response) => {
   try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required to enhance resume bullets.' });
+    }
     const { bulletPoint, targetRole = 'Software Intern' } = req.body;
     if (!bulletPoint) {
       return res.status(400).json({ error: 'bulletPoint is required' });
@@ -5202,9 +5710,9 @@ app.post('/api/ai/resume-enhance', async (req: Request, res: Response) => {
     }
 
     const prompt = `
-You are an expert resume editor. Transform this weak or basic resume bullet point into 3 professional, high-impact variations using strong action verbs, the STAR method, and quantifiable metrics for the role: "${targetRole}".
+You are an expert resume editor. Transform this weak or basic resume bullet point into 3 professional, high-impact variations using strong action verbs, the STAR method, and realistic measurable framing (use placeholders like [X%] if exact numbers are not provided rather than inventing fake metrics) for the role: "${String(targetRole).slice(0, 160)}".
 
-Original bullet: "${bulletPoint}"
+Original bullet: "${String(bulletPoint).slice(0, 800)}"
 
 Return JSON:
 {
@@ -5231,10 +5739,22 @@ Return JSON:
   }
 });
 
-// 4. AI Mock Interview Practice & Answer Evaluation (Supports English & Kannada)
+// 4. AI Mock Interview Practice & Answer Evaluation (Supports Beginner/Intermediate/Advanced & Indian Languages)
 app.post('/api/ai/mock-interview', async (req: Request, res: Response) => {
   try {
-    const { role, question, answer, stage = 'technical', language = 'English' } = req.body;
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required for mock interview evaluation.' });
+    }
+    const {
+      role,
+      question,
+      answer,
+      stage = 'technical',
+      difficulty = 'Intermediate',
+      language = 'English',
+      userContext = {},
+    } = req.body || {};
     if (!answer || !String(answer).trim()) {
       return res.status(400).json({ error: 'Answer is required for evaluation.' });
     }
@@ -5242,29 +5762,36 @@ app.post('/api/ai/mock-interview', async (req: Request, res: Response) => {
       return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
     }
 
-    const isKannada = language === 'Kannada' || /[\u0C80-\u0CFF]/.test(answer || '');
+    const activeLang = detectMentorLanguage(language, String(answer));
+    const activeDifficulty =
+      difficulty === 'Beginner' || difficulty === 'Advanced' ? difficulty : 'Intermediate';
 
     const prompt = `
-You are an expert interviewer for Indian companies hiring freshers and interns for the role: "${role}".
-Interview Stage: "${stage}".
-Candidate was asked: "${question}"
-Candidate answered: "${answer}"
+You are an expert interviewer for Indian companies hiring freshers and interns for the role: "${String(role || 'Software Intern').slice(0, 160)}".
+Interview Stage: "${String(stage).slice(0, 60)}"
+Difficulty Level: "${activeDifficulty}" (calibrate depth, expectations, and follow-up question complexity strictly to ${activeDifficulty} level)
+Candidate Skills Context: ${(Array.isArray(userContext?.skills) ? userContext.skills : []).slice(0, 20).join(', ') || 'Not specified'}
+Candidate was asked: "${String(question || '').slice(0, 1000)}"
+Candidate answered: "${String(answer).slice(0, 4000)}"
 
 Evaluate their answer fairly, constructively, and encouragingly.
-${isKannada ? 'Respond entirely in authentic KANNADA (ಕನ್ನಡ).' : 'Respond in clear, professional English.'}
+${MENTOR_LANGUAGE_PROMPTS[activeLang]}
 
 Provide:
-1. Score from 1 to 10 (and equivalent 10-100 scale).
-2. Detailed constructive feedback (strengths and areas to deepen).
-3. An improved exemplar response showing how to answer using the STAR method (Situation, Task, Action, Result).
-4. The next logical interview question to ask the candidate.
+1. Score from 1 to 10 (and equivalent 10-100 scale) plus a 1-sentence scoreExplanation justifying the score.
+2. Specific strengths (2-4 bullets) and weakAreas / improvements (2-4 specific gaps to fix).
+3. Clear constructive feedback summarizing how to elevate the response.
+4. A stronger exemplar answer using the STAR method (Situation, Task, Action, Result) or clean technical structure.
+5. The next logical ${activeDifficulty}-level interview question to ask the candidate (do not repeat the previous question).
 
 Return JSON:
 {
   "score": number (1-10),
   "scoreOutOf100": number (10-100),
+  "scoreExplanation": string,
   "feedback": string,
   "strengths": string[],
+  "weakAreas": string[],
   "improvements": string[],
   "improvedAnswer": string,
   "nextQuestion": string
@@ -5285,35 +5812,56 @@ Return JSON:
     );
 
     const result = cleanAndParseJSON(response.text || '{}');
+    if (!Array.isArray(result.weakAreas) && Array.isArray(result.improvements)) {
+      result.weakAreas = result.improvements;
+    } else if (!Array.isArray(result.improvements) && Array.isArray(result.weakAreas)) {
+      result.improvements = result.weakAreas;
+    }
     return res.json(result);
   } catch (error: any) {
     return sendAiError(res, error, 'Failed to evaluate interview answer with Gemini AI.');
   }
 });
 
-// 4b. AI Dynamic Interview Question Generator
+// 4b. AI Dynamic Interview Question Generator (Supports Difficulty Levels & Profile Personalization)
 app.post('/api/ai/interview-question', async (req: Request, res: Response) => {
   try {
-    const { role = 'Frontend Developer', stage = 'technical', questionNumber = 1, language = 'English' } = req.body;
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required to generate interview questions.' });
+    }
+    const {
+      role = 'Frontend Developer',
+      stage = 'technical',
+      difficulty = 'Intermediate',
+      questionNumber = 1,
+      language = 'English',
+      userContext = {},
+    } = req.body || {};
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
     }
 
-    const isKannada = language === 'Kannada';
+    const activeLang = detectMentorLanguage(language, '');
+    const activeDifficulty =
+      difficulty === 'Beginner' || difficulty === 'Advanced' ? difficulty : 'Intermediate';
 
     const prompt = `
-Generate an authentic, realistic interview question for an Indian campus placement or internship hiring drive.
-Target Role: "${role}"
-Stage: "${stage}" (screening, technical, or behavioral)
-Question Number in session: ${questionNumber}
-${isKannada ? 'Write the question and tips in KANNADA (ಕನ್ನಡ).' : 'Write in English.'}
+Generate ONE authentic, realistic interview question for an Indian campus placement or internship hiring drive.
+Target Role: "${String(role).slice(0, 160)}"
+Stage: "${String(stage).slice(0, 60)}" (screening, technical, or behavioral)
+Difficulty Level: "${activeDifficulty}" (Beginner = core fundamentals & simple examples; Intermediate = practical scenarios & trade-offs; Advanced = deep architecture, edge cases & optimization)
+Candidate Skills: ${(Array.isArray(userContext?.skills) ? userContext.skills : []).slice(0, 15).join(', ') || 'General'}
+Question Number in session: ${Number(questionNumber) || 1}
+${MENTOR_LANGUAGE_PROMPTS[activeLang]}
 
 Return JSON:
 {
   "question": string,
   "stage": string,
+  "difficulty": "${activeDifficulty}",
   "expectedKeyPoints": string[],
-  "timeLimitSeconds": number (usually 90)
+  "timeLimitSeconds": number (90 for Beginner/Intermediate, 120 for Advanced)
 }
 `;
 
@@ -5339,7 +5887,17 @@ Return JSON:
 // 5. AI Career Roadmap Generator
 app.post('/api/ai/roadmap', async (req: Request, res: Response) => {
   try {
-    const { careerGoal, currentLevel = 'Beginner', language = 'English' } = req.body;
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required to generate a career roadmap.' });
+    }
+    const {
+      careerGoal,
+      currentLevel = 'Beginner',
+      language = 'English',
+      userContext = {},
+      availableCourses = [],
+    } = req.body || {};
     if (!careerGoal) {
       return res.status(400).json({ error: 'Career goal is required.' });
     }
@@ -5347,19 +5905,27 @@ app.post('/api/ai/roadmap', async (req: Request, res: Response) => {
       return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
     }
 
-    const isKannada = language === 'Kannada';
+    const activeLang = detectMentorLanguage(language, String(careerGoal));
+    const courseTitles = (Array.isArray(availableCourses) ? availableCourses : [])
+      .slice(0, 25)
+      .map((c: any) => (typeof c === 'string' ? c : c?.title))
+      .filter(Boolean)
+      .join(', ');
 
     const prompt = `
-Create a comprehensive, motivating step-by-step career learning roadmap for a youth student aiming to become: "${careerGoal}".
-Current experience level: "${currentLevel}".
-${isKannada ? 'Provide titles, descriptions, and advice in KANNADA (ಕನ್ನಡ).' : 'Provide in English.'}
+Create a comprehensive, motivating step-by-step career learning roadmap for an Indian student aiming to become: "${String(careerGoal).slice(0, 180)}".
+Current experience level: "${String(currentLevel).slice(0, 60)}".
+Student Education/Branch: ${String(userContext?.branch || userContext?.education || 'Not specified').slice(0, 160)}
+Existing Skills: ${(Array.isArray(userContext?.skills) ? userContext.skills : []).slice(0, 25).join(', ') || 'None specified yet'}
+Available YuvaMitraa Platform Courses: ${courseTitles || 'General platform courses'}
+${MENTOR_LANGUAGE_PROMPTS[activeLang]}
 
 Return a valid JSON object matching:
 {
   "title": string,
   "estimatedMonths": number,
   "summary": string,
-  "targetStartingSalary": string (e.g. "₹4.5 LPA - ₹7.5 LPA" or "₹20,000 - ₹35,000 / month internship"),
+  "targetStartingSalary": string (realistic Indian fresher/intern range e.g. "₹4 LPA - ₹7 LPA" or "₹15,000 - ₹30,000 / month internship"),
   "phases": [
     {
       "phaseNumber": number,
@@ -5395,21 +5961,40 @@ Return a valid JSON object matching:
   }
 });
 
-// 5b. AI Personalized Learning Plan Generator
+// 5b. AI Personalized Learning Plan Generator (Grounded in Real YuvaMitraa Courses & User Profile)
 app.post('/api/ai/learning-plan', async (req: Request, res: Response) => {
   try {
-    const { targetSkillOrRole = 'Full Stack Developer', weeklyHours = 10, language = 'English', userSkills = [] } = req.body;
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required to generate a learning plan.' });
+    }
+    const {
+      targetSkillOrRole = 'Full Stack Developer',
+      weeklyHours = 10,
+      language = 'English',
+      userSkills = [],
+      availableCourses = [],
+      userContext = {},
+    } = req.body || {};
     if (!process.env.GEMINI_API_KEY) {
       return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
     }
 
-    const isKannada = language === 'Kannada';
+    const activeLang = detectMentorLanguage(language, String(targetSkillOrRole));
+    const realCourseTitles = (Array.isArray(availableCourses) ? availableCourses : [])
+      .slice(0, 30)
+      .map((c: any) => (typeof c === 'string' ? c : c?.title))
+      .filter(Boolean);
 
     const prompt = `
-Create a personalized 4-week skill development and learning plan for a student wanting to master: "${targetSkillOrRole}".
-Weekly time commitment: ${weeklyHours} hours/week.
-Existing skills: ${(userSkills || []).join(', ')}.
-${isKannada ? 'Output in KANNADA (ಕನ್ನಡ).' : 'Output in English.'}
+Create a personalized 4-week skill development and learning plan for an Indian student wanting to master: "${String(targetSkillOrRole).slice(0, 180)}".
+Weekly time commitment: ${Number(weeklyHours) || 10} hours/week.
+Existing skills: ${(Array.isArray(userSkills) ? userSkills : []).slice(0, 25).join(', ') || 'Beginner'}.
+Student Education/Branch: ${String(userContext?.branch || userContext?.education || 'Not specified').slice(0, 160)}.
+Career Goals: ${String(userContext?.careerGoals || 'Not specified').slice(0, 300)}.
+REAL YUVAMITRAA COURSES CATALOG (pick recommendedYuvaCourses ONLY from this list if matching courses exist; if none closely match, leave recommendedYuvaCourses as an empty array rather than inventing fake course titles):
+${realCourseTitles.join('\n') || 'None provided'}
+${MENTOR_LANGUAGE_PROMPTS[activeLang]}
 
 Return JSON:
 {
@@ -5452,6 +6037,10 @@ Return JSON:
 // 6. Translation API endpoint using Gemini
 app.post('/api/ai/translate', async (req: Request, res: Response) => {
   try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required for translation.' });
+    }
     const { text, targetLanguage } = req.body;
     if (!text || !targetLanguage || targetLanguage === 'English') {
       return res.json({ translatedText: text });
@@ -5463,10 +6052,10 @@ app.post('/api/ai/translate', async (req: Request, res: Response) => {
     const response = await generateContentWithRetry(
       {
         model: 'gemini-4-hydrogen',
-        contents: `Translate the following text accurately and naturally into ${targetLanguage}. Maintain any formatting and technical terms where appropriate.
+        contents: `Translate the following text accurately and naturally into ${String(targetLanguage).slice(0, 40)}. Maintain any formatting and technical terms where appropriate.
 Only return the translated string, without extra comments or quotation marks:
 
-${text}`,
+${String(text).slice(0, 5000)}`,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
@@ -5478,6 +6067,1774 @@ ${text}`,
     return res.json({ translatedText: response.text?.trim() || text });
   } catch (err: any) {
     return sendAiError(res, err, 'Translation failed.');
+  }
+});
+
+// =========================================================================
+// STUDENT MODE – AI HACKATHON & PROJECT RECOMMENDATION ASSISTANT ROUTES
+// =========================================================================
+
+type StudentHackathonCategory =
+  | 'AI/ML'
+  | 'Cybersecurity'
+  | 'Web Development'
+  | 'IoT'
+  | 'Robotics'
+  | 'Data Science';
+
+type StudentHackathonScope = 'College' | 'National' | 'International';
+
+interface LiveHackathonItem {
+  id: string;
+  name: string;
+  organizer: string;
+  date: string;
+  venue: string;
+  prizeMoney: string;
+  eligibility: string;
+  registrationUrl: string;
+  category: StudentHackathonCategory;
+  scope: StudentHackathonScope;
+  mode: 'Online' | 'Offline' | 'Hybrid';
+  source: string;
+  themes: string[];
+}
+
+const stripHtmlTagsSafe = (val: unknown): string =>
+  String(val || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+function classifyHackathonCategory(text: string): StudentHackathonCategory {
+  const lower = text.toLowerCase();
+  if (/(cyber|security|infosec|ctf|privacy|blockchain security|cryptography|zero trust)/.test(lower)) {
+    return 'Cybersecurity';
+  }
+  if (/(robot|drone|autonomous vehicle|mechatronics|ros\b|kinematics)/.test(lower)) {
+    return 'Robotics';
+  }
+  if (/(iot|embedded|arduino|raspberry|sensor|hardware|edge device|smart home|smart city)/.test(lower)) {
+    return 'IoT';
+  }
+  if (/(data science|analytics|big data|kaggle|sql|bi\b|forecasting|visualization|statistics)/.test(lower)) {
+    return 'Data Science';
+  }
+  if (/(ai\b|artificial intelligence|machine learning|ml\b|llm|genai|deep learning|nlp|computer vision|agentic)/.test(lower)) {
+    return 'AI/ML';
+  }
+  return 'Web Development';
+}
+
+function classifyHackathonScope(organizer: string, venue: string, name: string, source: string): StudentHackathonScope {
+  const combined = `${organizer} ${venue} ${name}`.toLowerCase();
+  if (/(university|college|institute|iit|nit|iiit|bits|vit|srm|campus|student chapter|ieee student|acm)/.test(combined)) {
+    return 'College';
+  }
+  if (/(india|national|bharat|karnataka|bengaluru|bangalore|mumbai|delhi|hyderabad|chennai|pune|aicte|sih|smart india|nasscom)/.test(combined)) {
+    return 'National';
+  }
+  if (source === 'Unstop') {
+    return 'National';
+  }
+  return 'International';
+}
+
+function detectHackathonMode(venue: string): 'Online' | 'Offline' | 'Hybrid' {
+  const v = venue.toLowerCase();
+  if (v.includes('hybrid')) return 'Hybrid';
+  if (v.includes('online') || v.includes('virtual') || v.includes('global') || v.includes('remote')) return 'Online';
+  return 'Offline';
+}
+
+let hackathonLiveCache: { items: LiveHackathonItem[]; sourcesUsed: string[]; fetchedAt: number } | null = null;
+const HACKATHON_CACHE_TTL_MS = 15 * 60 * 1000;
+
+async function fetchWithAbortTimeout(url: string, init: RequestInit = {}, timeoutMs: number = 8500): Promise<globalThis.Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchLiveDevpostHackathons(): Promise<LiveHackathonItem[]> {
+  try {
+    const res = await fetchWithAbortTimeout(
+      'https://devpost.com/api/hackathons?status[]=upcoming&status[]=open&per_page=24&order_by=deadline',
+      {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'YuvaMitraa-StudentMode/1.0',
+        },
+      },
+      8000
+    );
+    if (!res.ok) return [];
+    const data: any = await res.json();
+    const list = Array.isArray(data?.hackathons) ? data.hackathons : [];
+    const items: LiveHackathonItem[] = [];
+
+    for (const h of list) {
+      const regUrl = sanitizeSafeExternalUrl(h?.url);
+      const name = stripHtmlTagsSafe(h?.title);
+      if (!name || !regUrl) continue;
+
+      const organizer = stripHtmlTagsSafe(h?.organization_name) || 'Devpost Partner';
+      const date = stripHtmlTagsSafe(h?.submission_period_dates) || 'Check official page';
+      const venue = stripHtmlTagsSafe(h?.displayed_location?.location) || 'Online';
+      const prizeMoney = stripHtmlTagsSafe(h?.prize_amount) || 'See official details';
+      const themes = Array.isArray(h?.themes)
+        ? h.themes.map((t: any) => stripHtmlTagsSafe(t?.name || t)).filter(Boolean).slice(0, 6)
+        : [];
+      const eligibility = h?.invite_only
+        ? 'Invite-only — check eligibility on official page'
+        : h?.open_state === 'open'
+        ? 'Open for registration (check student/age rules on official page)'
+        : 'Upcoming — open to eligible participants';
+
+      const category = classifyHackathonCategory(`${name} ${themes.join(' ')} ${organizer}`);
+      const scope = classifyHackathonScope(organizer, venue, name, 'Devpost');
+
+      items.push({
+        id: `devpost-${String(h?.id || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40))}`,
+        name,
+        organizer,
+        date,
+        venue,
+        prizeMoney,
+        eligibility,
+        registrationUrl: regUrl,
+        category,
+        scope,
+        mode: detectHackathonMode(venue),
+        source: 'Devpost Live',
+        themes,
+      });
+    }
+    return items;
+  } catch (err: any) {
+    console.warn('[StudentMode] Devpost live fetch skipped:', err?.message || err);
+    return [];
+  }
+}
+
+async function fetchLiveUnstopHackathons(): Promise<LiveHackathonItem[]> {
+  try {
+    const res = await fetchWithAbortTimeout(
+      'https://unstop.com/api/public/competition/search-new?opportunity=hackathons&per_page=18&oppstatus=open',
+      {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'YuvaMitraa-StudentMode/1.0',
+        },
+      },
+      8000
+    );
+    if (!res.ok) return [];
+    const data: any = await res.json();
+    const list = Array.isArray(data?.data?.data) ? data.data.data : [];
+    const items: LiveHackathonItem[] = [];
+
+    for (const h of list) {
+      const seoUrl = String(h?.seo_url || h?.public_url || '').trim();
+      const candidateUrl = seoUrl.startsWith('http')
+        ? seoUrl
+        : seoUrl
+        ? `https://unstop.com/${seoUrl.replace(/^\/+/, '')}`
+        : '';
+      const regUrl = sanitizeSafeExternalUrl(candidateUrl);
+      const name = stripHtmlTagsSafe(h?.title);
+      if (!name || !regUrl) continue;
+
+      const organizer = stripHtmlTagsSafe(h?.organisation?.name || h?.organisation_name) || 'Unstop Organizer';
+      const startDate = h?.start_date ? String(h.start_date).slice(0, 10) : '';
+      const endDate = h?.end_date ? String(h.end_date).slice(0, 10) : '';
+      const date = startDate && endDate ? `${startDate} to ${endDate}` : endDate || startDate || 'Open Now';
+      const city = stripHtmlTagsSafe(h?.city || h?.region || '');
+      const venue = h?.region === 'online' || !city ? 'Online' : city;
+
+      let prizeMoney = 'Check official page';
+      if (Array.isArray(h?.prizes) && h.prizes.length > 0) {
+        const cashPrizes = h.prizes
+          .map((p: any) => Number(p?.cash || 0))
+          .filter((n: number) => Number.isFinite(n) && n > 0);
+        if (cashPrizes.length > 0) {
+          const total = cashPrizes.reduce((a: number, b: number) => a + b, 0);
+          const currency = h?.prizes[0]?.currency === 'USD' ? '$' : '₹';
+          prizeMoney = `${currency}${total.toLocaleString('en-IN')}`;
+        }
+      }
+
+      const filters = Array.isArray(h?.filters)
+        ? h.filters.map((f: any) => stripHtmlTagsSafe(f?.name || f)).filter(Boolean)
+        : [];
+      const eligibility = filters.length > 0 ? filters.slice(0, 3).join(', ') : 'Engineering & College Students';
+      const category = classifyHackathonCategory(`${name} ${filters.join(' ')} ${organizer}`);
+      const scope = classifyHackathonScope(organizer, venue, name, 'Unstop');
+
+      items.push({
+        id: `unstop-${String(h?.id || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40))}`,
+        name,
+        organizer,
+        date,
+        venue,
+        prizeMoney,
+        eligibility,
+        registrationUrl: regUrl,
+        category,
+        scope,
+        mode: detectHackathonMode(venue),
+        source: 'Unstop Live',
+        themes: filters.slice(0, 5),
+      });
+    }
+    return items;
+  } catch (err: any) {
+    console.warn('[StudentMode] Unstop live fetch skipped:', err?.message || err);
+    return [];
+  }
+}
+
+async function searchGroundedWebHackathons(
+  category: string,
+  scope: string,
+  searchQuery: string
+): Promise<{ items: LiveHackathonItem[]; groundingSources: { title: string; uri: string }[] }> {
+  if (!process.env.GEMINI_API_KEY) {
+    return { items: [], groundingSources: [] };
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const categoryClause = category && category !== 'All' ? `focused on ${category}` : 'across AI/ML, Cybersecurity, Web Development, IoT, Robotics, and Data Science';
+  const scopeClause = scope && scope !== 'All' ? `${scope}-level` : 'college, national (India), and international';
+  const queryClause = searchQuery ? `matching "${searchQuery}"` : '';
+
+  const prompt = `Today is ${today}. Search the live web for REAL, currently open or upcoming ${scopeClause} engineering student hackathons ${categoryClause} ${queryClause}.
+STRICT GROUNDING RULES:
+- Return ONLY real hackathons verified from Google Search results returned in this turn.
+- NEVER invent hackathon names, organizers, dates, prize amounts, or registration URLs.
+- For each hackathon, include the exact verified official registration URL found in search results.
+- Return ONLY a JSON array (no markdown fences or commentary outside JSON) of up to 8 objects with keys:
+  name, organizer, date, venue, prizeMoney, eligibility, registrationUrl, category (one of: "AI/ML", "Cybersecurity", "Web Development", "IoT", "Robotics", "Data Science"), scope (one of: "College", "National", "International"), themes (string array).
+- If no verified upcoming hackathons are found, return [].`;
+
+  try {
+    const response = await generateContentWithRetry(
+      {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          tools: [{ googleSearch: {} }],
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      },
+      45000,
+      'GroundedHackathons'
+    );
+
+    const rawChunks = (response as any)?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    const groundingSources: { title: string; uri: string }[] = [];
+    const allowedGroundedHosts = new Set<string>();
+    const allowedGroundedUrls = new Set<string>();
+
+    for (const chunk of rawChunks) {
+      const uri = sanitizeSafeExternalUrl(chunk?.web?.uri);
+      const title = stripHtmlTagsSafe(chunk?.web?.title || uri);
+      if (uri) {
+        groundingSources.push({ title, uri });
+        allowedGroundedUrls.add(uri);
+        try {
+          allowedGroundedHosts.add(new URL(uri).hostname.toLowerCase());
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    let parsed: any = [];
+    try {
+      parsed = cleanAndParseJSON(response.text || '[]');
+    } catch {
+      parsed = [];
+    }
+    const rawList = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.hackathons) ? parsed.hackathons : [];
+    const validCategories = new Set<StudentHackathonCategory>([
+      'AI/ML',
+      'Cybersecurity',
+      'Web Development',
+      'IoT',
+      'Robotics',
+      'Data Science',
+    ]);
+    const validScopes = new Set<StudentHackathonScope>(['College', 'National', 'International']);
+
+    const verifiedItems: LiveHackathonItem[] = [];
+    for (const item of rawList) {
+      const name = stripHtmlTagsSafe(item?.name);
+      if (!name) continue;
+      let regUrl = sanitizeSafeExternalUrl(item?.registrationUrl);
+
+      // Verify URL against grounded web sources (or match by title/domain) so zero fabricated URLs slip through
+      let isVerifiedGroundedUrl = false;
+      if (regUrl) {
+        try {
+          const host = new URL(regUrl).hostname.toLowerCase();
+          if (allowedGroundedUrls.has(regUrl) || allowedGroundedHosts.has(host)) {
+            isVerifiedGroundedUrl = true;
+          }
+        } catch {
+          regUrl = '';
+        }
+      }
+
+      if (!isVerifiedGroundedUrl && groundingSources.length > 0) {
+        const nameTokens = name.toLowerCase().split(/\s+/).filter(w => w.length > 3);
+        const matchedSource = groundingSources.find(src => {
+          const t = `${src.title} ${src.uri}`.toLowerCase();
+          return nameTokens.some(tok => t.includes(tok));
+        });
+        if (matchedSource) {
+          regUrl = matchedSource.uri;
+          isVerifiedGroundedUrl = true;
+        }
+      }
+
+      if (!isVerifiedGroundedUrl || !regUrl) continue;
+
+      const organizer = stripHtmlTagsSafe(item?.organizer) || 'Official Organizer';
+      const venue = stripHtmlTagsSafe(item?.venue) || 'Online';
+      const rawCat = String(item?.category || '').trim() as StudentHackathonCategory;
+      const cat = validCategories.has(rawCat) ? rawCat : classifyHackathonCategory(`${name} ${organizer}`);
+      const rawScope = String(item?.scope || '').trim() as StudentHackathonScope;
+      const sc = validScopes.has(rawScope) ? rawScope : classifyHackathonScope(organizer, venue, name, 'Web');
+
+      verifiedItems.push({
+        id: `web-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 42)}-${verifiedItems.length}`,
+        name,
+        organizer,
+        date: stripHtmlTagsSafe(item?.date) || 'See official page',
+        venue,
+        prizeMoney: stripHtmlTagsSafe(item?.prizeMoney) || 'See official page',
+        eligibility: stripHtmlTagsSafe(item?.eligibility) || 'Check official eligibility',
+        registrationUrl: regUrl,
+        category: cat,
+        scope: sc,
+        mode: detectHackathonMode(venue),
+        source: 'Google Search Verified',
+        themes: Array.isArray(item?.themes)
+          ? item.themes.map((t: any) => stripHtmlTagsSafe(t)).filter(Boolean).slice(0, 5)
+          : [cat],
+      });
+    }
+
+    return { items: verifiedItems, groundingSources: groundingSources.slice(0, 10) };
+  } catch (err: any) {
+    console.warn('[StudentMode] Grounded web hackathon search error:', err?.message || err);
+    return { items: [], groundingSources: [] };
+  }
+}
+
+// 1. Live Verified Hackathon Discovery
+app.post('/api/student-mode/hackathons', async (req: Request, res: Response) => {
+  try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Please sign in to explore live hackathons.' });
+    }
+
+    const category = String(req.body?.category || 'All').trim().slice(0, 40);
+    const scope = String(req.body?.scope || 'All').trim().slice(0, 30);
+    const searchQuery = String(req.body?.searchQuery || '').trim().slice(0, 120);
+    const forceRefresh = Boolean(req.body?.forceRefresh);
+    const useLiveWebSearch = Boolean(req.body?.useLiveWebSearch);
+
+    const now = Date.now();
+    if (forceRefresh || !hackathonLiveCache || now - hackathonLiveCache.fetchedAt > HACKATHON_CACHE_TTL_MS) {
+      const [devpostItems, unstopItems] = await Promise.all([
+        fetchLiveDevpostHackathons(),
+        fetchLiveUnstopHackathons(),
+      ]);
+      const combined: LiveHackathonItem[] = [];
+      const seenKeys = new Set<string>();
+      for (const item of [...unstopItems, ...devpostItems]) {
+        const key = `${item.name.toLowerCase().slice(0, 40)}|${item.registrationUrl.toLowerCase()}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        combined.push(item);
+      }
+      const sourcesUsed: string[] = [];
+      if (devpostItems.length > 0) sourcesUsed.push('Devpost Live API');
+      if (unstopItems.length > 0) sourcesUsed.push('Unstop Live API');
+      hackathonLiveCache = { items: combined, sourcesUsed, fetchedAt: now };
+    }
+
+    let pool = [...(hackathonLiveCache?.items || [])];
+    const sourcesUsed = [...(hackathonLiveCache?.sourcesUsed || [])];
+    let groundingSources: { title: string; uri: string }[] = [];
+
+    const filterItems = (items: LiveHackathonItem[]) =>
+      items.filter(item => {
+        if (category && category !== 'All' && item.category !== category) return false;
+        if (scope && scope !== 'All' && item.scope !== scope) return false;
+        if (searchQuery) {
+          const hay = `${item.name} ${item.organizer} ${item.venue} ${item.category} ${item.scope} ${item.eligibility} ${item.themes.join(' ')}`.toLowerCase();
+          if (!hay.includes(searchQuery.toLowerCase())) return false;
+        }
+        return true;
+      });
+
+    let filtered = filterItems(pool);
+
+    if (useLiveWebSearch || filtered.length < 3) {
+      const grounded = await searchGroundedWebHackathons(category, scope, searchQuery);
+      groundingSources = grounded.groundingSources;
+      if (grounded.items.length > 0) {
+        if (!sourcesUsed.includes('Google Search Grounding')) {
+          sourcesUsed.push('Google Search Grounding');
+        }
+        const seen = new Set(pool.map(p => `${p.name.toLowerCase().slice(0, 40)}|${p.registrationUrl.toLowerCase()}`));
+        for (const g of grounded.items) {
+          const key = `${g.name.toLowerCase().slice(0, 40)}|${g.registrationUrl.toLowerCase()}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            pool.unshift(g);
+          }
+        }
+        filtered = filterItems(pool);
+      }
+    }
+
+    const notice =
+      filtered.length === 0
+        ? 'No verified live hackathons matched this exact filter right now. Try broadening your filter, clicking Live Web Search, or checking official portals directly.'
+        : undefined;
+
+    return res.json({
+      hackathons: filtered.slice(0, 24),
+      sourcesUsed,
+      groundingSources,
+      fetchedAt: new Date(hackathonLiveCache?.fetchedAt || now).toISOString(),
+      notice,
+    });
+  } catch (err: any) {
+    console.error('[StudentMode] Hackathons error:', err);
+    return res.status(500).json({ error: 'Unable to fetch live hackathon listings right now. Please try again.' });
+  }
+});
+
+const STUDENT_PROJECT_IDEA_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING },
+    domain: { type: Type.STRING },
+    difficulty: { type: Type.STRING },
+    teamMode: { type: Type.STRING },
+    problemStatement: { type: Type.STRING },
+    abstract: { type: Type.STRING },
+    proposedSolution: { type: Type.STRING },
+    technologiesAndTools: { type: Type.ARRAY, items: { type: Type.STRING } },
+    requiredSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
+    implementationSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
+    expectedResults: { type: Type.STRING },
+    estimatedTime: { type: Type.STRING },
+    realWorldApplications: { type: Type.ARRAY, items: { type: Type.STRING } },
+    innovationAndUniqueness: { type: Type.STRING },
+  },
+  required: [
+    'title',
+    'domain',
+    'difficulty',
+    'teamMode',
+    'problemStatement',
+    'abstract',
+    'proposedSolution',
+    'technologiesAndTools',
+    'requiredSkills',
+    'implementationSteps',
+    'expectedResults',
+    'estimatedTime',
+    'realWorldApplications',
+    'innovationAndUniqueness',
+  ],
+};
+
+// 2. Personalized AI Project Recommendation (5 tailored projects with all 11 fields)
+app.post('/api/student-mode/recommend-projects', async (req: Request, res: Response) => {
+  try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required for AI project recommendations.' });
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    }
+
+    const branch = String(req.body?.branch || 'Computer Science & Engineering').trim().slice(0, 120);
+    const semester = String(req.body?.semester || '5th Semester').trim().slice(0, 40);
+    const programmingKnowledge = String(req.body?.programmingKnowledge || 'Intermediate').trim().slice(0, 120);
+    const technicalSkills = Array.isArray(req.body?.technicalSkills)
+      ? req.body.technicalSkills.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 20)
+      : String(req.body?.technicalSkills || '')
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean)
+          .slice(0, 20);
+    const interestedDomain = String(req.body?.interestedDomain || 'AI & Machine Learning').trim().slice(0, 120);
+    const rawDiff = String(req.body?.difficultyLevel || 'Intermediate').trim();
+    const difficultyLevel = ['Beginner', 'Intermediate', 'Advanced'].includes(rawDiff) ? rawDiff : 'Intermediate';
+    const rawTeam = String(req.body?.teamMode || 'Team').trim();
+    const teamMode = rawTeam === 'Individual' ? 'Individual' : 'Team';
+    const previousTitles = Array.isArray(req.body?.previousTitles)
+      ? req.body.previousTitles.map((t: any) => String(t || '').trim()).filter(Boolean).slice(0, 25)
+      : [];
+
+    const prompt = `You are a senior engineering mentor advising a university engineering student on competition-ready mini-projects, capstone projects, and hackathon builds.
+
+STUDENT PROFILE:
+- Engineering Branch: ${branch}
+- Semester: ${semester}
+- Programming Knowledge: ${programmingKnowledge}
+- Current Technical Skills: ${technicalSkills.length > 0 ? technicalSkills.join(', ') : 'Foundational programming'}
+- Interested Domain: ${interestedDomain}
+- Target Difficulty Level: ${difficultyLevel}
+- Project Format: ${teamMode} project
+
+${previousTitles.length > 0 ? `DO NOT REPEAT OR CLOSELY REPHRASE ANY OF THESE PREVIOUSLY SHOWN PROJECTS:\n- ${previousTitles.join('\n- ')}\n` : ''}
+
+INSTRUCTIONS:
+- Recommend EXACTLY 5 distinct, practical, innovative engineering projects tailored specifically to this student's branch, semester, skills, domain, difficulty level, and ${teamMode} scope.
+- Avoid overused cliché projects (no basic to-do app, no generic weather app, no basic movie recommender, no plain attendance QR app, no Titanic/Iris dataset demo).
+- Make every project realistic to build with concrete open-source tools, datasets, or affordable hardware where appropriate.
+- Every project must fill ALL 11 fields thoroughly:
+  1. title (crisp, distinctive project name)
+  2. problemStatement (specific real-world pain point)
+  3. abstract (concise 3-4 sentence technical abstract suitable for a college synopsis)
+  4. proposedSolution (clear engineering architecture & approach)
+  5. technologiesAndTools (5-8 concrete frameworks, libraries, databases, or hardware)
+  6. requiredSkills (4-7 specific skills the student will use or develop)
+  7. implementationSteps (5-7 ordered, actionable build steps)
+  8. expectedResults (measurable prototype outcomes and evaluation metrics)
+  9. estimatedTime (realistic timeframe, e.g., "4 weeks (35-45 hours)" or "6 weeks (team of 3)")
+  10. realWorldApplications (3-4 concrete deployment scenarios)
+  11. innovationAndUniqueness (what differentiates this from standard college projects)
+- Set "difficulty" to "${difficultyLevel}" and "teamMode" to "${teamMode}".`;
+
+    const response = await generateContentWithRetry(
+      {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              projects: {
+                type: Type.ARRAY,
+                items: STUDENT_PROJECT_IDEA_SCHEMA,
+              },
+            },
+            required: ['projects'],
+          },
+        },
+      },
+      55000,
+      'RecommendProjects'
+    );
+
+    const parsed = cleanAndParseJSON(response.text || '{}');
+    const projects = (Array.isArray(parsed?.projects) ? parsed.projects : []).slice(0, 5).map((p: any, idx: number) => ({
+      id: `proj-${Date.now()}-${idx}`,
+      title: String(p?.title || '').trim(),
+      domain: String(p?.domain || interestedDomain).trim(),
+      difficulty: (['Beginner', 'Intermediate', 'Advanced'].includes(p?.difficulty) ? p.difficulty : difficultyLevel),
+      teamMode: p?.teamMode === 'Individual' ? 'Individual' : teamMode,
+      problemStatement: String(p?.problemStatement || '').trim(),
+      abstract: String(p?.abstract || '').trim(),
+      proposedSolution: String(p?.proposedSolution || '').trim(),
+      technologiesAndTools: Array.isArray(p?.technologiesAndTools) ? p.technologiesAndTools.map(String).filter(Boolean).slice(0, 12) : [],
+      requiredSkills: Array.isArray(p?.requiredSkills) ? p.requiredSkills.map(String).filter(Boolean).slice(0, 10) : [],
+      implementationSteps: Array.isArray(p?.implementationSteps) ? p.implementationSteps.map(String).filter(Boolean).slice(0, 10) : [],
+      expectedResults: String(p?.expectedResults || '').trim(),
+      estimatedTime: String(p?.estimatedTime || '4-6 weeks').trim(),
+      realWorldApplications: Array.isArray(p?.realWorldApplications) ? p.realWorldApplications.map(String).filter(Boolean).slice(0, 6) : [],
+      innovationAndUniqueness: String(p?.innovationAndUniqueness || '').trim(),
+      source: 'recommendation',
+    })).filter((p: any) => p.title.length > 0);
+
+    if (projects.length === 0) {
+      return res.status(502).json({ error: 'Could not generate project recommendations. Please try again.' });
+    }
+
+    return res.json({ projects });
+  } catch (err: any) {
+    console.error('[StudentMode] Recommend projects error:', err);
+    return sendAiError(res, err, 'Failed to generate personalized project recommendations.');
+  }
+});
+
+// 3. Innovative Project Idea Generator (8 domains, anti-cliché, non-repeating)
+app.post('/api/student-mode/innovative-ideas', async (req: Request, res: Response) => {
+  try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required to generate innovative project ideas.' });
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    }
+
+    const allowedDomains = [
+      'AI & Machine Learning',
+      'Cybersecurity',
+      'Healthcare',
+      'Agriculture',
+      'Smart Cities',
+      'Environmental Protection',
+      'Education',
+      'IoT & Robotics',
+    ];
+    const rawDomain = String(req.body?.domain || 'AI & Machine Learning').trim();
+    const domain = allowedDomains.includes(rawDomain) ? rawDomain : 'AI & Machine Learning';
+    const customFocus = String(req.body?.customFocus || '').trim().slice(0, 200);
+    const rawDiff = String(req.body?.difficultyLevel || 'Intermediate').trim();
+    const difficultyLevel = ['Beginner', 'Intermediate', 'Advanced'].includes(rawDiff) ? rawDiff : 'Intermediate';
+    const teamMode = req.body?.teamMode === 'Individual' ? 'Individual' : 'Team';
+    const excludeTitles = Array.isArray(req.body?.excludeTitles)
+      ? req.body.excludeTitles.map((t: any) => String(t || '').trim()).filter(Boolean).slice(0, 30)
+      : [];
+
+    const prompt = `You are a hackathon judge and engineering innovation mentor generating standout, buildable project ideas for engineering students.
+
+DOMAIN: ${domain}
+DIFFICULTY LEVEL: ${difficultyLevel}
+FORMAT: ${teamMode}
+${customFocus ? `SPECIFIC THEME OR CONSTRAINT: ${customFocus}` : ''}
+
+STRICT ORIGINALITY RULES:
+- Generate 4 genuinely fresh, high-impact, practical ideas that win national hackathons and impress university project panels.
+- STRICTLY AVOID common, repetitive student clichés (e.g., generic disease prediction on Kaggle CSV, basic plant leaf classifier, basic smart dustbin, generic traffic light simulator, basic password strength meter, generic LMS/quiz app, generic chatbot wrapper, basic weather station, basic home light automation).
+- Focus on real, under-served engineering bottlenecks (e.g., offline-first edge diagnostics, verifiable supply-chain/privacy tools, low-cost vernacular accessibility, real-time anomaly mitigation, energy-aware micro-grid/campus optimization, human-in-the-loop safety).
+${excludeTitles.length > 0 ? `- NEVER repeat or closely duplicate these already-generated ideas:\n  * ${excludeTitles.join('\n  * ')}` : ''}
+- Return all 11 complete engineering fields for each idea. Set "domain" to "${domain}", "difficulty" to "${difficultyLevel}", and "teamMode" to "${teamMode}".`;
+
+    const response = await generateContentWithRetry(
+      {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              ideas: {
+                type: Type.ARRAY,
+                items: STUDENT_PROJECT_IDEA_SCHEMA,
+              },
+            },
+            required: ['ideas'],
+          },
+        },
+      },
+      55000,
+      'InnovativeIdeas'
+    );
+
+    const parsed = cleanAndParseJSON(response.text || '{}');
+    const ideas = (Array.isArray(parsed?.ideas) ? parsed.ideas : []).slice(0, 5).map((p: any, idx: number) => ({
+      id: `idea-${Date.now()}-${idx}`,
+      title: String(p?.title || '').trim(),
+      domain,
+      difficulty: (['Beginner', 'Intermediate', 'Advanced'].includes(p?.difficulty) ? p.difficulty : difficultyLevel),
+      teamMode: p?.teamMode === 'Individual' ? 'Individual' : teamMode,
+      problemStatement: String(p?.problemStatement || '').trim(),
+      abstract: String(p?.abstract || '').trim(),
+      proposedSolution: String(p?.proposedSolution || '').trim(),
+      technologiesAndTools: Array.isArray(p?.technologiesAndTools) ? p.technologiesAndTools.map(String).filter(Boolean).slice(0, 12) : [],
+      requiredSkills: Array.isArray(p?.requiredSkills) ? p.requiredSkills.map(String).filter(Boolean).slice(0, 10) : [],
+      implementationSteps: Array.isArray(p?.implementationSteps) ? p.implementationSteps.map(String).filter(Boolean).slice(0, 10) : [],
+      expectedResults: String(p?.expectedResults || '').trim(),
+      estimatedTime: String(p?.estimatedTime || '4-6 weeks').trim(),
+      realWorldApplications: Array.isArray(p?.realWorldApplications) ? p.realWorldApplications.map(String).filter(Boolean).slice(0, 6) : [],
+      innovationAndUniqueness: String(p?.innovationAndUniqueness || '').trim(),
+      source: 'innovative-generator',
+    })).filter((p: any) => p.title.length > 0);
+
+    if (ideas.length === 0) {
+      return res.status(502).json({ error: 'Could not generate innovative project ideas. Please try again.' });
+    }
+
+    return res.json({ ideas });
+  } catch (err: any) {
+    console.error('[StudentMode] Innovative ideas error:', err);
+    return sendAiError(res, err, 'Failed to generate innovative project ideas.');
+  }
+});
+
+// 4. Interactive AI Project Guide Chatbot
+app.post('/api/student-mode/project-guide', async (req: Request, res: Response) => {
+  try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required to chat with AI Project Guide.' });
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    }
+
+    const message = String(req.body?.message || '').trim().slice(0, 3000);
+    if (!message) {
+      return res.status(400).json({ error: 'Please enter a question for the AI Project Guide.' });
+    }
+
+    const topic = String(req.body?.topic || 'Project Selection').trim().slice(0, 60);
+    const selectedProject = req.body?.selectedProject && typeof req.body.selectedProject === 'object'
+      ? {
+          title: String(req.body.selectedProject.title || '').slice(0, 160),
+          domain: String(req.body.selectedProject.domain || '').slice(0, 80),
+          problemStatement: String(req.body.selectedProject.problemStatement || '').slice(0, 600),
+          proposedSolution: String(req.body.selectedProject.proposedSolution || '').slice(0, 600),
+          technologiesAndTools: Array.isArray(req.body.selectedProject.technologiesAndTools)
+            ? req.body.selectedProject.technologiesAndTools.map(String).slice(0, 12)
+            : [],
+        }
+      : null;
+
+    const studentContext = req.body?.studentContext && typeof req.body.studentContext === 'object'
+      ? {
+          name: String(req.body.studentContext.name || '').slice(0, 80),
+          branch: String(req.body.studentContext.branch || '').slice(0, 100),
+          semester: String(req.body.studentContext.semester || '').slice(0, 40),
+          skills: Array.isArray(req.body.studentContext.skills)
+            ? req.body.studentContext.skills.map(String).slice(0, 20)
+            : [],
+        }
+      : null;
+
+    const history = Array.isArray(req.body?.history)
+      ? req.body.history
+          .slice(-14)
+          .map((m: any) => ({
+            role: m?.sender === 'user' || m?.role === 'user' ? 'user' : 'model',
+            text: String(m?.text || '').trim().slice(0, 1800),
+          }))
+          .filter((m: any) => m.text.length > 0)
+      : [];
+
+    const systemInstruction = `You are the YuvaMitraa Student Mode AI Project Guide — a supportive, practical, beginner-friendly engineering project mentor for college students preparing mini-projects, capstones, and hackathons.
+
+ACTIVE FOCUS AREA: ${topic}
+${studentContext ? `STUDENT CONTEXT: Name: ${studentContext.name || 'Student'}, Branch: ${studentContext.branch || 'Engineering'}, Semester: ${studentContext.semester || 'College'}, Skills: ${studentContext.skills.join(', ') || 'Not specified'}` : ''}
+${selectedProject?.title ? `ACTIVE PROJECT CONTEXT:
+- Title: ${selectedProject.title}
+- Domain: ${selectedProject.domain}
+- Problem: ${selectedProject.problemStatement}
+- Solution: ${selectedProject.proposedSolution}
+- Tech Stack: ${selectedProject.technologiesAndTools.join(', ')}` : 'No specific project selected yet (help the student pick or design one if they ask).'}
+
+RESPONSE STYLE & QUALITY RULES:
+- Give simple, beginner-friendly, step-by-step explanations without intimidating jargon.
+- Structure replies cleanly with Markdown headings (## / ###), bullet points, numbered steps, and fenced code blocks.
+- When asked for Architecture Diagrams or Database Design, include a clean ASCII diagram or schema table inside a fenced code block so the student can copy or redraw it immediately.
+- When asked for Coding or Debugging help, explain the root cause simply and show clean, working, well-commented code.
+- When asked for Project Documentation, PPT preparation, or Hackathon Presentation, provide slide-by-slide outlines, viva/judge Q&A tips, and demo checklists.
+- Use conversation history to answer follow-ups naturally without repeating previous paragraphs.
+- Return valid JSON with "reply" (Markdown string) and "suggestedQuestions" (array of 3 concise, relevant next questions the student can click).`;
+
+    const contents: any[] = [
+      ...history.map((h: any) => ({ role: h.role, parts: [{ text: h.text }] })),
+      { role: 'user', parts: [{ text: message }] },
+    ];
+
+    const response = await generateContentWithRetry(
+      {
+        model: 'gemini-4-hydrogen',
+        contents,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              reply: { type: Type.STRING },
+              suggestedQuestions: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: ['reply', 'suggestedQuestions'],
+          },
+        },
+      },
+      55000,
+      'ProjectGuideChat'
+    );
+
+    const parsed = cleanAndParseJSON(response.text || '{}');
+    const reply = String(parsed?.reply || '').trim();
+    if (!reply) {
+      return res.status(502).json({ error: 'AI Project Guide returned an empty response. Please try again.' });
+    }
+    const suggestedQuestions = Array.isArray(parsed?.suggestedQuestions)
+      ? parsed.suggestedQuestions.map((q: any) => String(q || '').trim()).filter((q: string) => q.length > 3).slice(0, 3)
+      : [];
+
+    return res.json({ reply, suggestedQuestions });
+  } catch (err: any) {
+    console.error('[StudentMode] Project guide error:', err);
+    return sendAiError(res, err, 'Failed to get response from AI Project Guide.');
+  }
+});
+
+// 5. Adaptive Project Learning Roadmap Generator
+app.post('/api/student-mode/project-roadmap', async (req: Request, res: Response) => {
+  try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Authentication required to generate a project learning roadmap.' });
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+    }
+
+    const projectTitle = String(req.body?.projectTitle || '').trim().slice(0, 180);
+    if (!projectTitle) {
+      return res.status(400).json({ error: 'Please select or enter a project title to generate a roadmap.' });
+    }
+
+    const domain = String(req.body?.domain || 'Engineering').trim().slice(0, 100);
+    const rawDiff = String(req.body?.difficulty || 'Intermediate').trim();
+    const complexity = ['Beginner', 'Intermediate', 'Advanced'].includes(rawDiff) ? rawDiff : 'Intermediate';
+    const teamMode = req.body?.teamMode === 'Individual' ? 'Individual' : 'Team';
+    const technologiesAndTools = Array.isArray(req.body?.technologiesAndTools)
+      ? req.body.technologiesAndTools.map(String).filter(Boolean).slice(0, 15)
+      : [];
+    const problemStatement = String(req.body?.problemStatement || '').trim().slice(0, 600);
+    const proposedSolution = String(req.body?.proposedSolution || '').trim().slice(0, 600);
+
+    const recommendedWeeks = complexity === 'Beginner' ? 4 : complexity === 'Intermediate' ? 6 : 8;
+
+    const prompt = `Create a practical, step-by-step student build and learning roadmap for the following engineering project:
+- Project Title: ${projectTitle}
+- Domain: ${domain}
+- Complexity: ${complexity}
+- Team Mode: ${teamMode}
+- Technologies & Tools: ${technologiesAndTools.length > 0 ? technologiesAndTools.join(', ') : 'Choose the most beginner-friendly modern stack'}
+${problemStatement ? `- Problem Statement: ${problemStatement}` : ''}
+${proposedSolution ? `- Proposed Solution: ${proposedSolution}` : ''}
+
+SCHEDULE STRUCTURE:
+- Generate EXACTLY ${recommendedWeeks} weeks adapted to ${complexity} complexity.
+- Always follow the 4 clear engineering phases across the schedule:
+  * Phase 1 (Start): Learn Required Technologies & Setup
+  * Phase 2: System Design, Architecture & Planning
+  * Phase 3: Core Development & Integration
+  * Phase 4 (Final Week): Testing, Documentation & Final Presentation / Hackathon Demo
+- For Beginner (4 weeks): Week 1 = Learn Required Technologies, Week 2 = Design & Planning, Week 3 = Development, Week 4 = Testing & Final Presentation.
+- For Intermediate (6 weeks) or Advanced (8 weeks): Expand Phase 2 and Phase 3 across middle weeks so every week has a focused, achievable goal.
+- Each week MUST contain:
+  * weekNumber (1..${recommendedWeeks})
+  * phase (short phase label)
+  * title (clear weekly goal)
+  * summary (1-2 beginner-friendly sentences)
+  * resources (2-4 free official docs, tutorials, or practice topics — NO invented URLs, just clean resource names/topics)
+  * tasks (3-4 concrete, checkable tasks with unique id like "w1-t1", concise title, realistic estimatedHours integer, and tangible deliverable).`;
+
+    const response = await generateContentWithRetry(
+      {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              projectTitle: { type: Type.STRING },
+              totalWeeks: { type: Type.INTEGER },
+              complexity: { type: Type.STRING },
+              overview: { type: Type.STRING },
+              milestones: { type: Type.ARRAY, items: { type: Type.STRING } },
+              weeks: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    weekNumber: { type: Type.INTEGER },
+                    phase: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    summary: { type: Type.STRING },
+                    resources: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    tasks: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          title: { type: Type.STRING },
+                          estimatedHours: { type: Type.INTEGER },
+                          deliverable: { type: Type.STRING },
+                        },
+                        required: ['id', 'title', 'estimatedHours', 'deliverable'],
+                      },
+                    },
+                  },
+                  required: ['weekNumber', 'phase', 'title', 'summary', 'resources', 'tasks'],
+                },
+              },
+            },
+            required: ['projectTitle', 'totalWeeks', 'complexity', 'overview', 'milestones', 'weeks'],
+          },
+        },
+      },
+      55000,
+      'ProjectRoadmap'
+    );
+
+    const parsed = cleanAndParseJSON(response.text || '{}');
+    const weeks = (Array.isArray(parsed?.weeks) ? parsed.weeks : []).map((w: any, wIdx: number) => ({
+      weekNumber: Number(w?.weekNumber) || wIdx + 1,
+      phase: String(w?.phase || `Phase ${wIdx + 1}`).trim(),
+      title: String(w?.title || `Week ${wIdx + 1}`).trim(),
+      summary: String(w?.summary || '').trim(),
+      resources: Array.isArray(w?.resources) ? w.resources.map(String).filter(Boolean).slice(0, 6) : [],
+      tasks: (Array.isArray(w?.tasks) ? w.tasks : []).slice(0, 6).map((t: any, tIdx: number) => ({
+        id: String(t?.id || `w${wIdx + 1}-t${tIdx + 1}`).replace(/[^a-zA-Z0-9_-]/g, ''),
+        title: String(t?.title || '').trim(),
+        estimatedHours: Math.max(1, Math.min(40, Number(t?.estimatedHours) || 4)),
+        deliverable: String(t?.deliverable || '').trim(),
+      })).filter((t: any) => t.title.length > 0),
+    }));
+
+    if (weeks.length === 0) {
+      return res.status(502).json({ error: 'Could not generate a project roadmap. Please try again.' });
+    }
+
+    return res.json({
+      projectTitle: String(parsed?.projectTitle || projectTitle).trim(),
+      totalWeeks: weeks.length,
+      complexity,
+      overview: String(parsed?.overview || '').trim(),
+      milestones: Array.isArray(parsed?.milestones) ? parsed.milestones.map(String).filter(Boolean).slice(0, 6) : [],
+      weeks,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('[StudentMode] Project roadmap error:', err);
+    return sendAiError(res, err, 'Failed to generate project learning roadmap.');
+  }
+});
+
+// ============================================================================
+// AI-POWERED PERSONALIZED CAREER GUIDANCE ENDPOINTS
+// ============================================================================
+
+interface VerifiedOfficialPortal {
+  id: string;
+  title: string;
+  provider: string;
+  url: string;
+  topics: string[];
+  level: string;
+}
+
+const VERIFIED_OFFICIAL_LEARNING_PORTALS: VerifiedOfficialPortal[] = [
+  {
+    id: 'portal-swayam',
+    title: 'SWAYAM National MOOC Courses (Govt. of India)',
+    provider: 'Ministry of Education, Govt. of India',
+    url: 'https://swayam.gov.in/',
+    topics: ['computer science', 'engineering', 'management', 'finance', 'accounting', 'economics', 'data science', 'ai', 'soft skills', 'communication', 'commerce', 'electrical', 'mechanical'],
+    level: 'Beginner to Advanced',
+  },
+  {
+    id: 'portal-nptel',
+    title: 'NPTEL IIT & IISc Certification Courses',
+    provider: 'IITs & IISc (NPTEL)',
+    url: 'https://nptel.ac.in/',
+    topics: ['algorithms', 'dsa', 'data structures', 'python', 'java', 'machine learning', 'deep learning', 'dbms', 'operating systems', 'computer networks', 'embedded', 'iot', 'robotics', 'cloud', 'cybersecurity'],
+    level: 'Intermediate to Advanced',
+  },
+  {
+    id: 'portal-skill-india',
+    title: 'Skill India Digital Hub Free Courses',
+    provider: 'NSDC — Ministry of Skill Development',
+    url: 'https://www.skillindiadigital.gov.in/',
+    topics: ['digital marketing', 'excel', 'tally', 'gst', 'communication', 'customer support', 'operations', 'retail', 'office', 'business', 'career readiness'],
+    level: 'Beginner to Intermediate',
+  },
+  {
+    id: 'portal-mdn',
+    title: 'MDN Web Docs — Structured Web Development Curriculum',
+    provider: 'Mozilla Developer Network',
+    url: 'https://developer.mozilla.org/en-US/curriculum/',
+    topics: ['html', 'css', 'javascript', 'web development', 'frontend', 'accessibility', 'rest api', 'http', 'browser'],
+    level: 'Beginner to Intermediate',
+  },
+  {
+    id: 'portal-react',
+    title: 'React Official Interactive Documentation',
+    provider: 'React Team (Meta Open Source)',
+    url: 'https://react.dev/learn',
+    topics: ['react', 'frontend', 'jsx', 'hooks', 'state management', 'ui components', 'spa'],
+    level: 'Beginner to Intermediate',
+  },
+  {
+    id: 'portal-typescript',
+    title: 'TypeScript Official Handbook',
+    provider: 'Microsoft TypeScript',
+    url: 'https://www.typescriptlang.org/docs/handbook/intro.html',
+    topics: ['typescript', 'javascript', 'static typing', 'frontend', 'backend', 'node'],
+    level: 'Intermediate',
+  },
+  {
+    id: 'portal-python',
+    title: 'Official Python 3 Tutorial & Standard Library',
+    provider: 'Python Software Foundation',
+    url: 'https://docs.python.org/3/tutorial/',
+    topics: ['python', 'scripting', 'automation', 'backend', 'data analysis', 'ai', 'ml'],
+    level: 'Beginner to Intermediate',
+  },
+  {
+    id: 'portal-freecodecamp',
+    title: 'freeCodeCamp Open Curriculum & Projects',
+    provider: 'freeCodeCamp.org',
+    url: 'https://www.freecodecamp.org/learn/',
+    topics: ['web development', 'javascript', 'node', 'express', 'mongodb', 'apis', 'python', 'data analysis', 'information security', 'responsive design'],
+    level: 'Beginner to Intermediate',
+  },
+  {
+    id: 'portal-kaggle',
+    title: 'Kaggle Learn — Practical Data Science & ML Micro-Courses',
+    provider: 'Kaggle',
+    url: 'https://www.kaggle.com/learn',
+    topics: ['machine learning', 'data science', 'pandas', 'sql', 'data visualization', 'deep learning', 'feature engineering', 'nlp', 'ai'],
+    level: 'Beginner to Intermediate',
+  },
+  {
+    id: 'portal-sqlbolt',
+    title: 'SQLBolt Interactive SQL Lessons',
+    provider: 'SQLBolt',
+    url: 'https://sqlbolt.com/',
+    topics: ['sql', 'database', 'postgresql', 'mysql', 'dbms', 'data analytics', 'backend'],
+    level: 'Beginner',
+  },
+  {
+    id: 'portal-git',
+    title: 'Pro Git Official Book & Reference',
+    provider: 'Git Project',
+    url: 'https://git-scm.com/doc',
+    topics: ['git', 'github', 'version control', 'collaboration', 'devops', 'software engineering'],
+    level: 'Beginner',
+  },
+  {
+    id: 'portal-docker',
+    title: 'Docker Official Get Started Guide',
+    provider: 'Docker Docs',
+    url: 'https://docs.docker.com/get-started/',
+    topics: ['docker', 'containers', 'devops', 'cloud', 'deployment', 'backend', 'ci/cd'],
+    level: 'Intermediate',
+  },
+  {
+    id: 'portal-owasp',
+    title: 'OWASP Top 10 & Application Security Guides',
+    provider: 'OWASP Foundation',
+    url: 'https://owasp.org/www-project-top-ten/',
+    topics: ['cybersecurity', 'security', 'web security', 'penetration testing', 'networking', 'ethical hacking'],
+    level: 'Intermediate',
+  },
+  {
+    id: 'portal-figma',
+    title: 'Figma Official Design & Prototyping Tutorials',
+    provider: 'Figma Learn',
+    url: 'https://help.figma.com/hc/en-us/categories/360002051613',
+    topics: ['figma', 'ui/ux', 'product design', 'wireframing', 'prototyping', 'design systems', 'user research'],
+    level: 'Beginner to Intermediate',
+  },
+  {
+    id: 'portal-android',
+    title: 'Android Developers Official Kotlin & Compose Courses',
+    provider: 'Google Android Developers',
+    url: 'https://developer.android.com/courses',
+    topics: ['android', 'kotlin', 'mobile development', 'jetpack compose', 'app development'],
+    level: 'Beginner to Intermediate',
+  },
+];
+
+function sanitizeCareerGuidanceProfileInput(raw: any) {
+  const cleanStr = (val: unknown, max: number) => String(val || '').trim().slice(0, max);
+  const cleanArr = (val: unknown, maxItems: number, maxLen: number) =>
+    Array.isArray(val)
+      ? val.map((item) => String(item || '').trim().slice(0, maxLen)).filter(Boolean).slice(0, maxItems)
+      : [];
+  const projects = Array.isArray(raw?.projects)
+    ? raw.projects
+        .slice(0, 10)
+        .map((p: any) => ({
+          title: cleanStr(p?.title, 120),
+          description: cleanStr(p?.description, 260),
+          technologies: cleanArr(p?.technologies, 8, 50),
+        }))
+        .filter((p: any) => p.title.length > 0)
+    : [];
+
+  return {
+    education: cleanStr(raw?.education, 160),
+    course: cleanStr(raw?.course, 140),
+    branch: cleanStr(raw?.branch, 140),
+    institution: cleanStr(raw?.institution, 160),
+    studyYear: cleanStr(raw?.studyYear, 50),
+    graduationYear: cleanStr(raw?.graduationYear, 20),
+    cgpa: cleanStr(raw?.cgpa, 20),
+    location: cleanStr(raw?.location || 'India', 120),
+    workModePreference: cleanStr(raw?.workModePreference || 'Any', 30),
+    skills: cleanArr(raw?.skills, 40, 60),
+    nonTechnicalSkills: cleanArr(raw?.nonTechnicalSkills, 20, 60),
+    interests: cleanArr(raw?.interests, 25, 60),
+    preferredRoles: cleanArr(raw?.preferredRoles, 12, 80),
+    preferredDomain: cleanStr(raw?.preferredDomain, 120),
+    careerGoals: cleanStr(raw?.careerGoals, 450),
+    projects,
+    resumeSummary: cleanStr(raw?.resumeSummary, 2000),
+    enrolledCourses: cleanArr(raw?.enrolledCourses, 12, 120),
+  };
+}
+
+function formatProfilePromptSummary(profile: ReturnType<typeof sanitizeCareerGuidanceProfileInput>): string {
+  const lines = [
+    `Education: ${[profile.education, profile.course, profile.branch].filter(Boolean).join(' | ') || 'Not specified yet'}`,
+    `Institution / Year: ${[profile.institution, profile.studyYear, profile.graduationYear ? `Class of ${profile.graduationYear}` : '', profile.cgpa ? `CGPA ${profile.cgpa}` : ''].filter(Boolean).join(' · ') || 'Not specified'}`,
+    `Location & Work Mode: ${profile.location} (${profile.workModePreference})`,
+    `Technical Skills (${profile.skills.length}): ${profile.skills.length > 0 ? profile.skills.join(', ') : 'None listed yet'}`,
+    `Soft / Non-Technical Skills: ${profile.nonTechnicalSkills.length > 0 ? profile.nonTechnicalSkills.join(', ') : 'None listed'}`,
+    `Interests: ${profile.interests.length > 0 ? profile.interests.join(', ') : 'Not specified'}`,
+    `Target Roles / Domain: ${[...profile.preferredRoles, profile.preferredDomain].filter(Boolean).join(', ') || 'Open to suggestions'}`,
+    `Career Goals: ${profile.careerGoals || 'Not specified yet'}`,
+    `Projects (${profile.projects.length}): ${
+      profile.projects.length > 0
+        ? profile.projects
+            .map((p: { title: string; description: string; technologies: string[] }) => `${p.title} [${p.technologies.join(', ')}] — ${p.description}`)
+            .join('; ')
+        : 'No projects added yet'
+    }`,
+    `Enrolled YuvaMitraa Courses: ${profile.enrolledCourses.length > 0 ? profile.enrolledCourses.join('; ') : 'None yet'}`,
+  ];
+  if (profile.resumeSummary) {
+    lines.push(`Resume Excerpt: ${profile.resumeSummary.slice(0, 1200)}`);
+  }
+  return lines.join('\n');
+}
+
+// 1. Analyze Student Profile & Recommend Career Paths
+app.post('/api/career-guidance/analyze', async (req: Request, res: Response) => {
+  try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Please sign in to access Personalized Career Guidance.' });
+    }
+
+    const profile = sanitizeCareerGuidanceProfileInput(req.body?.profile);
+    const language = detectMentorLanguage(req.body?.language, '');
+
+    const prompt = `You are a senior Indian Career Mentor & Academic Advisor inside YuvaMitraa.
+Analyze this authenticated student's real profile and produce honest, specific, actionable career guidance.
+
+STUDENT PROFILE:
+${formatProfilePromptSummary(profile)}
+
+STRICT RULES:
+1. Ground EVERY insight and recommendation in the student's actual education, skills, interests, projects, and career goals above. Never invent skills, projects, or degrees the student does not have.
+2. Never mention fake companies, fake courses, or fabricated job statistics.
+3. Recommend exactly 4 realistic career paths suited for this student in India (ordered from best fit to exploratory fit).
+4. For each career path:
+   - Assign fitLevel strictly as "Strong Fit", "Good Fit", or "Emerging Fit" based honestly on how many skills/interests/projects actually align.
+   - Provide a clear 2-sentence fitExplanation explicitly referencing the student's profile.
+   - List matchedSkills strictly from skills/technologies the student actually has (empty array if beginner with none yet).
+   - List 4-6 missingSkills with priority ("Core" or "Recommended") and a specific 1-sentence whyItMatters explanation.
+   - List 3 realistic fresher/entry-level job titles in India (typicalRoles).
+   - Provide a realistic, hype-free entryOutlookIndia description (no invented salary guarantees).
+5. ${MENTOR_LANGUAGE_PROMPTS[language]} (Keep JSON keys in English.)`;
+
+    const response = await generateContentWithRetry(
+      {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: { type: Type.STRING },
+              currentStrengths: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    area: { type: Type.STRING },
+                    detail: { type: Type.STRING },
+                  },
+                  required: ['area', 'detail'],
+                },
+              },
+              interestAlignment: { type: Type.STRING },
+              readinessGaps: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              careerPaths: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    domain: { type: Type.STRING },
+                    fitLevel: { type: Type.STRING },
+                    fitExplanation: { type: Type.STRING },
+                    matchedSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    missingSkills: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          skill: { type: Type.STRING },
+                          priority: { type: Type.STRING },
+                          whyItMatters: { type: Type.STRING },
+                        },
+                        required: ['skill', 'priority', 'whyItMatters'],
+                      },
+                    },
+                    typicalRoles: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    entryOutlookIndia: { type: Type.STRING },
+                  },
+                  required: [
+                    'id',
+                    'title',
+                    'domain',
+                    'fitLevel',
+                    'fitExplanation',
+                    'matchedSkills',
+                    'missingSkills',
+                    'typicalRoles',
+                    'entryOutlookIndia',
+                  ],
+                },
+              },
+            },
+            required: ['summary', 'currentStrengths', 'interestAlignment', 'readinessGaps', 'careerPaths'],
+          },
+        },
+      },
+      50000,
+      'CareerGuidanceAnalyze'
+    );
+
+    const parsed = cleanAndParseJSON(response.text || '{}');
+    const rawPaths = Array.isArray(parsed?.careerPaths) ? parsed.careerPaths : [];
+    const careerPaths = rawPaths.slice(0, 5).map((cp: any, idx: number) => {
+      const title = String(cp?.title || `Career Path ${idx + 1}`).trim().slice(0, 120);
+      const rawFit = String(cp?.fitLevel || '').trim();
+      const fitLevel: 'Strong Fit' | 'Good Fit' | 'Emerging Fit' =
+        rawFit === 'Strong Fit' || rawFit === 'Good Fit' || rawFit === 'Emerging Fit'
+          ? rawFit
+          : idx === 0
+          ? 'Strong Fit'
+          : idx <= 2
+          ? 'Good Fit'
+          : 'Emerging Fit';
+
+      return {
+        id:
+          String(cp?.id || title)
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 60) || `career-${idx + 1}`,
+        title,
+        domain: String(cp?.domain || 'Technology').trim().slice(0, 80),
+        fitLevel,
+        fitExplanation: String(cp?.fitExplanation || '').trim().slice(0, 500),
+        matchedSkills: Array.isArray(cp?.matchedSkills)
+          ? cp.matchedSkills.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 12)
+          : [],
+        missingSkills: (Array.isArray(cp?.missingSkills) ? cp.missingSkills : [])
+          .slice(0, 8)
+          .map((m: any) => ({
+            skill: String(m?.skill || '').trim().slice(0, 80),
+            priority: String(m?.priority) === 'Recommended' ? ('Recommended' as const) : ('Core' as const),
+            whyItMatters: String(m?.whyItMatters || '').trim().slice(0, 260),
+          }))
+          .filter((m: any) => m.skill.length > 0),
+        typicalRoles: Array.isArray(cp?.typicalRoles)
+          ? cp.typicalRoles.map((r: any) => String(r || '').trim()).filter(Boolean).slice(0, 5)
+          : [],
+        entryOutlookIndia: String(cp?.entryOutlookIndia || '').trim().slice(0, 320),
+      };
+    });
+
+    if (careerPaths.length === 0) {
+      return res.status(502).json({ error: 'Could not generate career path recommendations. Please try again.' });
+    }
+
+    return res.json({
+      summary: String(parsed?.summary || '').trim().slice(0, 700),
+      currentStrengths: (Array.isArray(parsed?.currentStrengths) ? parsed.currentStrengths : [])
+        .slice(0, 5)
+        .map((s: any) => ({
+          area: String(s?.area || '').trim().slice(0, 100),
+          detail: String(s?.detail || '').trim().slice(0, 300),
+        }))
+        .filter((s: any) => s.area.length > 0),
+      interestAlignment: String(parsed?.interestAlignment || '').trim().slice(0, 500),
+      readinessGaps: Array.isArray(parsed?.readinessGaps)
+        ? parsed.readinessGaps.map((g: any) => String(g || '').trim()).filter(Boolean).slice(0, 6)
+        : [],
+      careerPaths,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('[CareerGuidance] Analyze error:', err);
+    return sendAiError(res, err, 'Failed to analyze your student career profile.');
+  }
+});
+
+// 2. Generate Selected Career Plan (Missing Skills, Real Courses & Verified Resources, Step-by-Step Roadmap, Interview Prep)
+app.post('/api/career-guidance/career-plan', async (req: Request, res: Response) => {
+  try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Please sign in to generate your personalized career plan.' });
+    }
+
+    const profile = sanitizeCareerGuidanceProfileInput(req.body?.profile);
+    const language = detectMentorLanguage(req.body?.language, '');
+    const careerRaw = req.body?.selectedCareer || {};
+    const careerTitle = String(careerRaw?.title || '').trim().slice(0, 120);
+    const careerId =
+      String(careerRaw?.id || careerTitle)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60) || 'selected-career';
+    const careerDomain = String(careerRaw?.domain || '').trim().slice(0, 80);
+
+    if (!careerTitle) {
+      return res.status(400).json({ error: 'Please select a career path first.' });
+    }
+
+    // Strict verified catalog courses sent from the app (prevent fake courses)
+    type CatalogCourseSummary = {
+      id: string;
+      title: string;
+      category: string;
+      level: string;
+      durationHours: number;
+      skillsTaught: string[];
+    };
+
+    const catalogCourses: CatalogCourseSummary[] = (Array.isArray(req.body?.catalogCourses) ? req.body.catalogCourses : [])
+      .slice(0, 30)
+      .map((c: any): CatalogCourseSummary => ({
+        id: String(c?.id || '').trim().slice(0, 80),
+        title: String(c?.title || '').trim().slice(0, 160),
+        category: String(c?.category || '').trim().slice(0, 60),
+        level: String(c?.level || 'Beginner').trim().slice(0, 40),
+        durationHours: Number(c?.durationHours) || 0,
+        skillsTaught: Array.isArray(c?.skillsTaught) ? c.skillsTaught.map(String).slice(0, 10) : [],
+      }))
+      .filter((c: CatalogCourseSummary) => Boolean(c.id && c.title));
+
+    const catalogById = new Map<string, CatalogCourseSummary>(
+      catalogCourses.map((c: CatalogCourseSummary) => [c.id, c])
+    );
+    const portalById = new Map<string, VerifiedOfficialPortal>(
+      VERIFIED_OFFICIAL_LEARNING_PORTALS.map((p) => [p.id, p])
+    );
+
+    const prompt = `You are a Personal AI Career Mentor inside YuvaMitraa building a deep, honest, step-by-step career plan for:
+SELECTED CAREER PATH: "${careerTitle}" (Domain: ${careerDomain || 'General'})
+
+STUDENT PROFILE:
+${formatProfilePromptSummary(profile)}
+
+REAL YUVAMITRAA COURSES AVAILABLE (ONLY choose IDs from this exact list for yuvamitraa-course items):
+${catalogCourses.map((c: CatalogCourseSummary) => `- id="${c.id}" | "${c.title}" (${c.category}, ${c.level}, ${c.durationHours}h) | topics: ${c.skillsTaught.join(', ')}`).join('\n') || 'None'}
+
+VERIFIED OFFICIAL PUBLIC LEARNING PORTALS (ONLY choose IDs from this exact list for official-portal items):
+${VERIFIED_OFFICIAL_LEARNING_PORTALS.map((p) => `- id="${p.id}" | "${p.title}" by ${p.provider} | topics: ${p.topics.join(', ')}`).join('\n')}
+
+STRICT RULES:
+1. Build a 4-stage step-by-step roadmap tailored to this student's EXISTING skills (do not waste Stage 1 repeating skills they already listed; build logically from where they are today).
+   - Stage 1: Foundation & Core Gap Closure
+   - Stage 2: Applied Tools & Intermediate Mastery
+   - Stage 3: Portfolio Projects & Real-World Practice
+   - Stage 4: Internship & Interview Readiness
+   - Each stage must have 3-4 concrete, checkable tasks with unique IDs like "${careerId}-s1-t1", realistic estimatedHours (2-20), targetSkill, and a clear milestoneDeliverable.
+2. For missingSkillBreakdown: identify 5-7 specific skills the student is missing for "${careerTitle}" (skip skills already in their profile), mark priority ("Core" or "Recommended"), and give a clear 1-sentence whyItMatters explanation.
+3. For coursePicks: select 2-4 matching real YuvaMitraa course IDs from the list above (ONLY if genuinely relevant to "${careerTitle}" or its missing skills!) and 3-4 matching official portal IDs from the verified portal list above. For EACH pick, specify the exact targetSkill it addresses and a clear 1-sentence reason why it helps this student. NEVER invent course IDs or external URLs!
+4. For interviewQuestions: generate 6 tailored interview questions for "${careerTitle}":
+   - 2 "Technical" questions testing core concepts & missing skills
+   - 2 "Project Deep-Dive" questions directly referencing the student's listed projects (or portfolio project design if they have no projects yet)
+   - 2 "Behavioral" questions for fresher/internship interviews using STAR format
+   - Each question must include difficulty ("Beginner" | "Intermediate" | "Advanced"), whyAsked (explanation), 3-4 keyPointsToCover, and a concise sampleFramework.
+5. ${MENTOR_LANGUAGE_PROMPTS[language]} (Keep JSON keys, IDs, and enum values in English.)`;
+
+    const response = await generateContentWithRetry(
+      {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              overview: { type: Type.STRING },
+              estimatedTimeline: { type: Type.STRING },
+              missingSkillBreakdown: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    skill: { type: Type.STRING },
+                    priority: { type: Type.STRING },
+                    whyItMatters: { type: Type.STRING },
+                  },
+                  required: ['skill', 'priority', 'whyItMatters'],
+                },
+              },
+              coursePicks: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    kind: { type: Type.STRING },
+                    refId: { type: Type.STRING },
+                    targetSkill: { type: Type.STRING },
+                    reason: { type: Type.STRING },
+                  },
+                  required: ['kind', 'refId', 'targetSkill', 'reason'],
+                },
+              },
+              roadmapStages: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    stageNumber: { type: Type.INTEGER },
+                    title: { type: Type.STRING },
+                    timeframe: { type: Type.STRING },
+                    objective: { type: Type.STRING },
+                    whyThisStage: { type: Type.STRING },
+                    milestoneDeliverable: { type: Type.STRING },
+                    tasks: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          title: { type: Type.STRING },
+                          detail: { type: Type.STRING },
+                          targetSkill: { type: Type.STRING },
+                          estimatedHours: { type: Type.INTEGER },
+                        },
+                        required: ['id', 'title', 'detail', 'targetSkill', 'estimatedHours'],
+                      },
+                    },
+                  },
+                  required: [
+                    'stageNumber',
+                    'title',
+                    'timeframe',
+                    'objective',
+                    'whyThisStage',
+                    'milestoneDeliverable',
+                    'tasks',
+                  ],
+                },
+              },
+              interviewQuestions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                    difficulty: { type: Type.STRING },
+                    question: { type: Type.STRING },
+                    whyAsked: { type: Type.STRING },
+                    keyPointsToCover: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    sampleFramework: { type: Type.STRING },
+                  },
+                  required: ['id', 'category', 'difficulty', 'question', 'whyAsked', 'keyPointsToCover', 'sampleFramework'],
+                },
+              },
+            },
+            required: [
+              'overview',
+              'estimatedTimeline',
+              'missingSkillBreakdown',
+              'coursePicks',
+              'roadmapStages',
+              'interviewQuestions',
+            ],
+          },
+        },
+      },
+      60000,
+      'CareerGuidancePlan'
+    );
+
+    const parsed = cleanAndParseJSON(response.text || '{}');
+
+    // Strictly resolve ONLY real catalog courses and verified official portals
+    const learningResources: Array<{
+      id: string;
+      title: string;
+      provider: string;
+      type: 'yuvamitraa-course' | 'official-portal';
+      targetSkill: string;
+      reason: string;
+      courseId?: string;
+      url?: string;
+      duration?: string;
+      level?: string;
+    }> = [];
+    const seenResourceKeys = new Set<string>();
+
+    for (const pick of Array.isArray(parsed?.coursePicks) ? parsed.coursePicks : []) {
+      const refId = String(pick?.refId || '').trim();
+      const targetSkill = String(pick?.targetSkill || careerTitle).trim().slice(0, 80);
+      const reason = String(pick?.reason || '').trim().slice(0, 280);
+      if (!refId || seenResourceKeys.has(refId)) continue;
+
+      if (catalogById.has(refId)) {
+        const course = catalogById.get(refId)!;
+        seenResourceKeys.add(refId);
+        learningResources.push({
+          id: `ym-${course.id}`,
+          title: course.title,
+          provider: 'YuvaMitraa Course Catalog',
+          type: 'yuvamitraa-course',
+          targetSkill,
+          reason: reason || `Builds ${targetSkill} directly inside YuvaMitraa with hands-on quizzes and certificate.`,
+          courseId: course.id,
+          duration: course.durationHours ? `${course.durationHours} hrs` : undefined,
+          level: course.level,
+        });
+      } else if (portalById.has(refId)) {
+        const portal = portalById.get(refId)!;
+        seenResourceKeys.add(refId);
+        learningResources.push({
+          id: portal.id,
+          title: portal.title,
+          provider: portal.provider,
+          type: 'official-portal',
+          targetSkill,
+          reason: reason || `Official public learning resource covering ${targetSkill}.`,
+          url: sanitizeSafeExternalUrl(portal.url),
+          level: portal.level,
+        });
+      }
+    }
+
+    // Always ensure at least SWAYAM / NPTEL verified fallback if AI returned too few valid IDs
+    if (learningResources.length < 2) {
+      for (const fallbackPortal of VERIFIED_OFFICIAL_LEARNING_PORTALS.slice(0, 2)) {
+        if (!seenResourceKeys.has(fallbackPortal.id)) {
+          seenResourceKeys.add(fallbackPortal.id);
+          learningResources.push({
+            id: fallbackPortal.id,
+            title: fallbackPortal.title,
+            provider: fallbackPortal.provider,
+            type: 'official-portal',
+            targetSkill: careerDomain || careerTitle,
+            reason: `Verified public Indian learning portal offering free courses relevant to ${careerTitle}.`,
+            url: fallbackPortal.url,
+            level: fallbackPortal.level,
+          });
+        }
+      }
+    }
+
+    const missingSkillBreakdown = (Array.isArray(parsed?.missingSkillBreakdown) ? parsed.missingSkillBreakdown : [])
+      .slice(0, 8)
+      .map((m: any) => ({
+        skill: String(m?.skill || '').trim().slice(0, 80),
+        priority: String(m?.priority) === 'Recommended' ? ('Recommended' as const) : ('Core' as const),
+        whyItMatters: String(m?.whyItMatters || '').trim().slice(0, 260),
+      }))
+      .filter((m: any) => m.skill.length > 0);
+
+    const roadmapStages = (Array.isArray(parsed?.roadmapStages) ? parsed.roadmapStages : [])
+      .slice(0, 5)
+      .map((st: any, sIdx: number) => ({
+        stageNumber: Number(st?.stageNumber) || sIdx + 1,
+        title: String(st?.title || `Stage ${sIdx + 1}`).trim().slice(0, 120),
+        timeframe: String(st?.timeframe || `Weeks ${sIdx * 3 + 1}–${(sIdx + 1) * 3}`).trim().slice(0, 60),
+        objective: String(st?.objective || '').trim().slice(0, 260),
+        whyThisStage: String(st?.whyThisStage || '').trim().slice(0, 280),
+        milestoneDeliverable: String(st?.milestoneDeliverable || '').trim().slice(0, 220),
+        tasks: (Array.isArray(st?.tasks) ? st.tasks : [])
+          .slice(0, 5)
+          .map((t: any, tIdx: number) => ({
+            id:
+              `${careerId}-s${sIdx + 1}-t${tIdx + 1}`
+                .replace(/[^a-zA-Z0-9_-]/g, '')
+                .slice(0, 80),
+            title: String(t?.title || '').trim().slice(0, 140),
+            detail: String(t?.detail || '').trim().slice(0, 280),
+            targetSkill: String(t?.targetSkill || '').trim().slice(0, 80),
+            estimatedHours: Math.max(1, Math.min(40, Number(t?.estimatedHours) || 5)),
+          }))
+          .filter((t: any) => t.title.length > 0),
+      }))
+      .filter((st: any) => st.tasks.length > 0);
+
+    const validCategories = new Set(['Technical', 'Project Deep-Dive', 'Behavioral']);
+    const validDiffs = new Set(['Beginner', 'Intermediate', 'Advanced']);
+    const interviewQuestions = (Array.isArray(parsed?.interviewQuestions) ? parsed.interviewQuestions : [])
+      .slice(0, 8)
+      .map((q: any, qIdx: number) => {
+        const cat = validCategories.has(String(q?.category)) ? String(q.category) : 'Technical';
+        const diff = validDiffs.has(String(q?.difficulty)) ? String(q.difficulty) : 'Intermediate';
+        return {
+          id: `${careerId}-q${qIdx + 1}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80),
+          category: cat as 'Technical' | 'Project Deep-Dive' | 'Behavioral',
+          difficulty: diff as 'Beginner' | 'Intermediate' | 'Advanced',
+          question: String(q?.question || '').trim().slice(0, 320),
+          whyAsked: String(q?.whyAsked || '').trim().slice(0, 280),
+          keyPointsToCover: Array.isArray(q?.keyPointsToCover)
+            ? q.keyPointsToCover.map((kp: any) => String(kp || '').trim()).filter(Boolean).slice(0, 5)
+            : [],
+          sampleFramework: String(q?.sampleFramework || '').trim().slice(0, 420),
+        };
+      })
+      .filter((q: any) => q.question.length > 0);
+
+    return res.json({
+      careerId,
+      careerTitle,
+      overview: String(parsed?.overview || '').trim().slice(0, 500),
+      estimatedTimeline: String(parsed?.estimatedTimeline || '10–14 Weeks').trim().slice(0, 60),
+      missingSkillBreakdown,
+      learningResources: learningResources.slice(0, 8),
+      roadmapStages,
+      interviewQuestions,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('[CareerGuidance] Career plan error:', err);
+    return sendAiError(res, err, 'Failed to generate your selected career roadmap and learning plan.');
+  }
+});
+
+// 3. On-Demand Targeted Interview Prep Question Set for Selected Career
+app.post('/api/career-guidance/interview-prep', async (req: Request, res: Response) => {
+  try {
+    const caller = await authenticateAiCaller(req);
+    if (!caller) {
+      return res.status(401).json({ error: 'Please sign in to generate interview preparation questions.' });
+    }
+
+    const profile = sanitizeCareerGuidanceProfileInput(req.body?.profile);
+    const careerTitle = String(req.body?.careerTitle || '').trim().slice(0, 120);
+    const category = String(req.body?.category || 'All').trim();
+    const difficulty = String(req.body?.difficulty || 'Intermediate').trim();
+
+    if (!careerTitle) {
+      return res.status(400).json({ error: 'Career title is required to generate interview questions.' });
+    }
+
+    const categoryInstruction =
+      category === 'Technical' || category === 'Project Deep-Dive' || category === 'Behavioral'
+        ? `Generate 5 distinct "${category}" interview questions at ${difficulty} level.`
+        : `Generate 6 distinct interview questions at ${difficulty} level: 2 Technical, 2 Project Deep-Dive (referencing the student's actual projects if listed), and 2 Behavioral (STAR).`;
+
+    const prompt = `You are a technical hiring manager & Indian campus placement interviewer preparing a student for "${careerTitle}" internships and entry-level roles.
+
+STUDENT PROFILE:
+${formatProfilePromptSummary(profile)}
+
+TASK:
+${categoryInstruction}
+Make every question fresh, realistic, and tailored to this student's background. Never invent fake company names. Include why interviewers ask each question, 3-4 key points to cover, and a concise sampleFramework.`;
+
+    const response = await generateContentWithRetry(
+      {
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    category: { type: Type.STRING },
+                    difficulty: { type: Type.STRING },
+                    question: { type: Type.STRING },
+                    whyAsked: { type: Type.STRING },
+                    keyPointsToCover: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    sampleFramework: { type: Type.STRING },
+                  },
+                  required: ['category', 'difficulty', 'question', 'whyAsked', 'keyPointsToCover', 'sampleFramework'],
+                },
+              },
+            },
+            required: ['questions'],
+          },
+        },
+      },
+      45000,
+      'CareerGuidanceInterviewPrep'
+    );
+
+    const parsed = cleanAndParseJSON(response.text || '{}');
+    const validCategories = new Set(['Technical', 'Project Deep-Dive', 'Behavioral']);
+    const validDiffs = new Set(['Beginner', 'Intermediate', 'Advanced']);
+    const stamp = Date.now().toString(36);
+    const questions = (Array.isArray(parsed?.questions) ? parsed.questions : [])
+      .slice(0, 8)
+      .map((q: any, idx: number) => ({
+        id: `iq-${stamp}-${idx + 1}`,
+        category: (validCategories.has(String(q?.category))
+          ? String(q.category)
+          : category === 'Project Deep-Dive' || category === 'Behavioral'
+          ? category
+          : 'Technical') as 'Technical' | 'Project Deep-Dive' | 'Behavioral',
+        difficulty: (validDiffs.has(String(q?.difficulty))
+          ? String(q.difficulty)
+          : validDiffs.has(difficulty)
+          ? difficulty
+          : 'Intermediate') as 'Beginner' | 'Intermediate' | 'Advanced',
+        question: String(q?.question || '').trim().slice(0, 320),
+        whyAsked: String(q?.whyAsked || '').trim().slice(0, 280),
+        keyPointsToCover: Array.isArray(q?.keyPointsToCover)
+          ? q.keyPointsToCover.map((kp: any) => String(kp || '').trim()).filter(Boolean).slice(0, 5)
+          : [],
+        sampleFramework: String(q?.sampleFramework || '').trim().slice(0, 420),
+      }))
+      .filter((q: any) => q.question.length > 0);
+
+    return res.json({ questions });
+  } catch (err: any) {
+    console.error('[CareerGuidance] Interview prep error:', err);
+    return sendAiError(res, err, 'Failed to generate interview preparation questions.');
   }
 });
 

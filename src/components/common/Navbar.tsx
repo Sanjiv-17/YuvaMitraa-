@@ -153,6 +153,20 @@ export const Navbar: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSetting
             </button>
           )}
 
+          {/* Student Mode Quick Switcher */}
+          <button
+            onClick={() => setActiveTab('student-mode')}
+            title="Open Student Mode – AI Hackathon & Project Assistant"
+            className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold rounded-xl transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              activeTab === 'student-mode'
+                ? 'bg-gradient-to-r from-blue-600 to-purple-600 text-white shadow-xs'
+                : 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 hover:bg-purple-50 hover:text-purple-700 hover:border-purple-300'
+            }`}
+          >
+            <GraduationCap className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Student Mode</span>
+          </button>
+
           {/* Language Selector */}
           <div className="relative">
             <button
@@ -401,6 +415,17 @@ export const Navbar: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSetting
                     <span>Experienced Career Hub</span>
                   </button>
                 )}
+
+                <button
+                  onClick={() => {
+                    setActiveTab('student-mode');
+                    setShowUserMenu(false);
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                >
+                  <GraduationCap className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+                  <span>Student Mode (Hackathons &amp; Projects)</span>
+                </button>
 
                 <button
                   onClick={() => {

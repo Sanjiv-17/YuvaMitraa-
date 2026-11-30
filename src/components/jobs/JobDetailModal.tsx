@@ -1,13 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { 
   X, 
-  Sparkles, 
   CheckCircle2, 
-  AlertCircle, 
-  XCircle, 
-  BookOpen, 
-  Building2, 
-  MapPin, 
   Clock, 
   Send, 
   Loader2, 
@@ -16,14 +10,14 @@ import {
   Bookmark,
   Check,
   ExternalLink,
-  Globe
+  Globe,
+  MapPin
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { Job, EligibilityResult } from '../../types';
-import { checkEligibility } from '../../services/api';
-import { jobToCandidate, scoreInternshipForStudent } from '../../services/matchingEngine';
+import { EligibilityResult } from '../../types';
 import { openExternalUrl } from '../../utils/navigation';
 import { isRemoteOrGlobalLocation } from '../../utils/opportunityFilter';
+import { OnDemandEligibilityChecker } from './OnDemandEligibilityChecker';
 
 export const JobDetailModal: React.FC = () => {
   const { 
@@ -36,14 +30,9 @@ export const JobDetailModal: React.FC = () => {
     savedJobIds, 
     toggleSaveJob,
     calculateDistance,
-    setSelectedCourseForPlayer,
-    courses,
-    setActiveTab
   } = useApp();
 
-  const [isCheckingAI, setIsCheckingAI] = useState(false);
   const [eligibilityResult, setEligibilityResult] = useState<EligibilityResult | null>(null);
-  const [eligibilityError, setEligibilityError] = useState<string | null>(null);
   const [isApplying, setIsApplying] = useState(false);
   const [isSubmittingApply, setIsSubmittingApply] = useState(false);
   const [coverLetter, setCoverLetter] = useState('');
@@ -56,7 +45,6 @@ export const JobDetailModal: React.FC = () => {
         `Hello ${selectedJobForDetail.company || 'Team'}, I am excited to apply for the ${selectedJobForDetail.title} position. With my background in ${user?.education || 'relevant coursework'} and skills in ${(user?.skills || []).slice(0, 3).join(', ') || 'practical technologies'}, I am confident in adding real value to your projects.`
       );
       setEligibilityResult(null);
-      setEligibilityError(null);
       setIsApplying(Boolean(openApplyModal));
       setIsSubmittingApply(false);
       setAppliedSuccess(false);
@@ -64,38 +52,49 @@ export const JobDetailModal: React.FC = () => {
     }
   }, [selectedJobForDetail?.id, openApplyModal]);
 
+  const eligibilityOpportunity = useMemo(() => {
+    if (!selectedJobForDetail) return null;
+    const reqParts = [
+      (selectedJobForDetail.requiredSkills || []).length > 0
+        ? `Required Skills: ${selectedJobForDetail.requiredSkills.join(', ')}`
+        : '',
+      (selectedJobForDetail.responsibilities || []).length > 0
+        ? `Responsibilities: ${selectedJobForDetail.responsibilities.join('; ')}`
+        : '',
+      selectedJobForDetail.description || '',
+    ].filter(Boolean);
+
+    return {
+      id: selectedJobForDetail.id,
+      title: selectedJobForDetail.title,
+      company: selectedJobForDetail.company,
+      requirements: reqParts.join('\n'),
+      eligibility: selectedJobForDetail.eligibility || 'Not specified in listing',
+    };
+  }, [selectedJobForDetail]);
+
   const handleCloseModal = () => {
     setOpenApplyModal(false);
     setSelectedJobForDetail(null);
   };
 
-  if (!selectedJobForDetail) return null;
+  if (!selectedJobForDetail || !eligibilityOpportunity) return null;
 
   const job = selectedJobForDetail;
   const isSaved = (savedJobIds || []).includes(job.id);
   const isRemoteOrGlobal = isRemoteOrGlobalLocation(job.location, job.type, job.opportunitySource);
   const distance = !isRemoteOrGlobal ? calculateDistance(job.coordinates) : 0;
-  const instantMatch = scoreInternshipForStudent(user, jobToCandidate(job));
-
-  const handleRunEligibility = async () => {
-    setIsCheckingAI(true);
-    setEligibilityError(null);
-    try {
-      const result = await checkEligibility(job, user);
-      setEligibilityResult(result);
-    } catch (err: any) {
-      setEligibilityError(err?.message || 'Unable to run AI eligibility check right now. Please try again.');
-    } finally {
-      setIsCheckingAI(false);
-    }
-  };
 
   const handleApplySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setApplyErrorMessage(null);
     setIsSubmittingApply(true);
     try {
-      const success = await applyForJob(job, coverLetter, eligibilityResult?.matchScore || 85);
+      const success = await applyForJob(
+        job,
+        coverLetter,
+        eligibilityResult?.matchPercentage ?? 0
+      );
       if (success) {
         setAppliedSuccess(true);
         setTimeout(() => {
@@ -121,35 +120,35 @@ export const JobDetailModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-3 sm:p-4 overflow-y-auto animate-in fade-in duration-200">
-      <div className="bg-white rounded-3xl shadow-2xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden border border-slate-200">
+      <div className="bg-white dark:bg-slate-900 rounded-3xl shadow-2xl max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden border border-slate-200 dark:border-slate-800">
         
         {/* Modal Header */}
-        <div className="p-5 border-b border-slate-200 flex items-start justify-between gap-4 bg-slate-50/80 shrink-0">
+        <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-4 bg-slate-50/80 dark:bg-slate-900 shrink-0">
           <div className="flex items-start gap-3.5">
             <img
               src={job.companyLogo}
               alt={job.company}
-              className="w-13 h-13 rounded-2xl object-cover border border-slate-200 shadow-xs"
+              className="w-13 h-13 rounded-2xl object-cover border border-slate-200 dark:border-slate-700 shadow-xs"
             />
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base sm:text-lg font-bold text-slate-900">{job.title}</h2>
+                <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">{job.title}</h2>
                 {job.isVerified ? (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                     <span>{job.verificationEvidence || 'Verified Genuine'}</span>
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-300">
                     <Clock className="w-3.5 h-3.5" /> Verification Pending
                   </span>
                 )}
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
                   Source: {job.opportunitySource || 'Direct Employer'}
                 </span>
               </div>
-              <p className="text-xs font-semibold text-slate-600 mt-0.5">{job.company}</p>
-              <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500 mt-1">
+              <p className="text-xs font-semibold text-slate-600 dark:text-slate-300 mt-0.5">{job.company}</p>
+              <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400 mt-1">
                 <span className="flex items-center gap-1">
                   <MapPin className="w-3.5 h-3.5 text-slate-400" />
                   <span>{job.location}</span>
@@ -166,15 +165,15 @@ export const JobDetailModal: React.FC = () => {
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               onClick={handleShareWhatsapp}
-              className="p-2 rounded-xl text-slate-500 hover:text-emerald-600 hover:bg-slate-100 transition-colors"
+              className="p-2 rounded-xl text-slate-500 hover:text-emerald-600 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
               title="Share on WhatsApp"
             >
               <Share2 className="w-4 h-4" />
             </button>
             <button
               onClick={() => toggleSaveJob(job.id)}
-              className={`p-2 rounded-xl transition-colors ${
-                isSaved ? 'text-[#FF7A00] bg-orange-50' : 'text-slate-500 hover:bg-slate-100'
+              className={`p-2 rounded-xl transition-colors cursor-pointer ${
+                isSaved ? 'text-[#FF7A00] bg-orange-50 dark:bg-orange-950/50' : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
               title="Save Job"
             >
@@ -182,7 +181,7 @@ export const JobDetailModal: React.FC = () => {
             </button>
             <button
               onClick={handleCloseModal}
-              className="p-2 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+              className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
@@ -190,197 +189,25 @@ export const JobDetailModal: React.FC = () => {
         </div>
 
         {/* Modal Scrollable Body */}
-        <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-6">
-          
-          {/* AI Eligibility Section */}
-          <div className="bg-gradient-to-br from-orange-50/90 via-amber-50/50 to-sky-50/60 p-5 rounded-2xl border border-orange-200/80 shadow-xs space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-lg bg-[#FF7A00] text-white flex items-center justify-center">
-                  <Sparkles className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-xs sm:text-sm font-bold text-slate-900">
-                    AI Resume & Skill Eligibility Checker
-                  </h3>
-                  <p className="text-[11px] text-slate-500">
-                    Instant comparison against resume: <span className="font-semibold text-slate-700">{user?.resumeFileName || 'Profile Resume'}</span>
-                  </p>
-                </div>
-              </div>
-
-              {!eligibilityResult && (
-                <button
-                  onClick={handleRunEligibility}
-                  disabled={isCheckingAI}
-                  className="px-4 py-2 rounded-xl bg-[#FF7A00] hover:bg-[#E06900] text-white text-xs font-bold shadow-xs hover:shadow-md transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  {isCheckingAI ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Analyzing...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Check My Eligibility</span>
-                    </>
-                  )}
-                </button>
-              )}
+        <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+          {/* Eligibility Box */}
+          <div className="space-y-3">
+            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-4 text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+              <span className="font-bold text-slate-900 dark:text-white">Eligibility: </span>
+              <span>
+                {job.eligibility ||
+                  ((job.requiredSkills || []).length > 0
+                    ? `Candidates with experience in ${job.requiredSkills.slice(0, 5).join(', ')}. Review full requirements below.`
+                    : 'Open to eligible candidates. Review the role requirements below.')}
+              </span>
             </div>
 
-            {/* Instant Deterministic Eligibility & Missing Qualifications Snapshot */}
-            {!eligibilityResult && (
-              <div className="bg-white/95 dark:bg-slate-800 p-3.5 rounded-xl border border-orange-200/70 dark:border-slate-700 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-black text-slate-900 dark:text-white">
-                      {instantMatch.matchScore}% Match
-                    </span>
-                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                      instantMatch.eligibilityStatus === 'Eligible'
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        : instantMatch.eligibilityStatus === 'Partially Eligible'
-                        ? 'bg-amber-50 text-amber-800 border-amber-200'
-                        : 'bg-rose-50 text-rose-700 border-rose-200'
-                    }`}>
-                      {instantMatch.eligibilityStatus || 'Partially Eligible'}
-                    </span>
-                  </div>
-                  <span className="text-[10px] text-slate-500">
-                    {instantMatch.matchedSkills.length}/{instantMatch.requiredSkills.length} required skills matched
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                  {instantMatch.matchReason}
-                </p>
-                {instantMatch.missingQualifications && instantMatch.missingQualifications.length > 0 && (
-                  <div className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 p-2 rounded-lg border border-amber-200/70 dark:border-amber-800">
-                    <span className="font-bold">Missing Qualifications: </span>
-                    <span>{instantMatch.missingQualifications.join(' • ')}</span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {eligibilityError && (
-              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center justify-between gap-2">
-                <span>{eligibilityError}</span>
-                <button
-                  type="button"
-                  onClick={handleRunEligibility}
-                  className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold shrink-0 cursor-pointer"
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-
-            {/* AI Result Card */}
-            {eligibilityResult && (
-              <div className="space-y-4 pt-2 border-t border-orange-200/60 animate-in fade-in duration-300">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-xl border border-orange-100 shadow-2xs">
-                  
-                  <div className="flex items-center gap-3">
-                    <div className="relative w-14 h-14 flex items-center justify-center rounded-full bg-slate-50 border-4 border-orange-400">
-                      <span className="text-sm font-black text-slate-800">
-                        {eligibilityResult.matchScore}%
-                      </span>
-                    </div>
-
-                    <div>
-                      <div className="flex items-center gap-1.5">
-                        <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${
-                          eligibilityResult.status === 'Eligible'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : eligibilityResult.status === 'Partially Eligible'
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-red-100 text-red-800'
-                        }`}>
-                          {eligibilityResult.status}
-                        </span>
-                        <span className="text-[11px] text-slate-400">Match Verdict</span>
-                      </div>
-                      <p className="text-xs text-slate-600 mt-1 max-w-md">
-                        {eligibilityResult.summary}
-                      </p>
-                    </div>
-                  </div>
-
-                  <button
-                    onClick={handleRunEligibility}
-                    disabled={isCheckingAI}
-                    className="text-xs text-[#FF7A00] hover:underline self-end sm:self-auto font-semibold"
-                  >
-                    Re-check
-                  </button>
-                </div>
-
-                {/* Matched vs Missing Skills */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="bg-white p-3 rounded-xl border border-emerald-100">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-700 mb-2">
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Matched Skills ({(eligibilityResult.matchedSkills || []).length})</span>
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {(eligibilityResult.matchedSkills || []).map((s, i) => (
-                        <span key={i} className="text-[10px] bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-md font-medium">
-                          {s}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="bg-white p-3 rounded-xl border border-amber-100">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-amber-700 mb-2">
-                      <AlertCircle className="w-4 h-4" />
-                      <span>Missing Skills to Learn ({(eligibilityResult.missingSkills || []).length})</span>
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {(eligibilityResult.missingSkills || []).map((s, i) => (
-                        <span key={i} className="text-[10px] bg-amber-50 text-amber-700 px-2 py-0.5 rounded-md font-medium">
-                          {s}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-                {/* AI Improvement Suggestions */}
-                <div className="bg-white p-3.5 rounded-xl border border-slate-200">
-                  <div className="text-xs font-bold text-slate-800 mb-1.5">
-                    AI Actionable Suggestions:
-                  </div>
-                  <ul className="space-y-1 text-xs text-slate-600 list-disc list-inside">
-                    {(eligibilityResult.suggestions || []).map((sug, sIdx) => (
-                      <li key={sIdx}>{sug}</li>
-                    ))}
-                  </ul>
-                </div>
-
-                {/* Bridge Courses Recommendation */}
-                <div className="bg-sky-50/80 p-3.5 rounded-xl border border-sky-200 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <BookOpen className="w-5 h-5 text-[#0284C7] shrink-0" />
-                    <div>
-                      <h4 className="text-xs font-bold text-slate-800">Fill the Gap with YuvaMitraa Certified Courses</h4>
-                      <p className="text-[11px] text-slate-500">Earn a certificate in 2-3 hours to boost your score.</p>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => {
-                      handleCloseModal();
-                      setActiveTab('courses');
-                    }}
-                    className="px-3 py-1.5 bg-[#0284C7] hover:bg-sky-600 text-white text-xs font-bold rounded-lg shrink-0 shadow-xs cursor-pointer"
-                  >
-                    View Courses
-                  </button>
-                </div>
-              </div>
-            )}
+            {/* On-Demand Check Eligibility Button & Result Card */}
+            <OnDemandEligibilityChecker
+              opportunity={eligibilityOpportunity}
+              onResultReady={setEligibilityResult}
+              onNavigateAway={handleCloseModal}
+            />
           </div>
 
           {/* Official Source Gateway Notice */}
@@ -543,7 +370,11 @@ export const JobDetailModal: React.FC = () => {
                 rel="noopener noreferrer"
                 onClick={async () => {
                   try {
-                    await applyForJob(job, 'Applied via official external portal redirect', eligibilityResult?.matchScore || 85);
+                    await applyForJob(
+                      job,
+                      'Applied via official external portal redirect',
+                      eligibilityResult?.matchPercentage ?? 0
+                    );
                   } catch {
                     // Non-blocking when redirecting to external official portal
                   }

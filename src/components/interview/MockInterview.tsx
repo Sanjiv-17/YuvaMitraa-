@@ -20,7 +20,13 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { practiceMockInterview, transcribeAudioApi } from '../../services/api';
+import {
+  practiceMockInterview,
+  generateInterviewQuestion,
+  transcribeAudioApi,
+  MentorDifficulty,
+  MentorLanguage,
+} from '../../services/api';
 
 const INTERVIEW_STAGES = [
   { id: 'screening', label: 'Round 1: Screening & HR', desc: 'Background, cultural fit, strengths & career goals' },
@@ -28,10 +34,25 @@ const INTERVIEW_STAGES = [
   { id: 'behavioral', label: 'Round 3: STAR Behavioral', desc: 'Conflict resolution, leadership & deadline pressure' }
 ];
 
+const DIFFICULTY_LEVELS: Array<{ id: MentorDifficulty; label: string; hint: string }> = [
+  { id: 'Beginner', label: 'Beginner', hint: 'Core basics & fundamentals' },
+  { id: 'Intermediate', label: 'Intermediate', hint: 'Practical scenarios & trade-offs' },
+  { id: 'Advanced', label: 'Advanced', hint: 'Deep architecture & edge cases' },
+];
+
+const INTERVIEW_LANGUAGES: Array<{ id: MentorLanguage; label: string; speechCode: string }> = [
+  { id: 'English', label: 'English', speechCode: 'en-IN' },
+  { id: 'Kannada', label: 'ಕನ್ನಡ', speechCode: 'kn-IN' },
+  { id: 'Hindi', label: 'हिन्दी', speechCode: 'hi-IN' },
+  { id: 'Tamil', label: 'தமிழ்', speechCode: 'ta-IN' },
+  { id: 'Telugu', label: 'తెలుగు', speechCode: 'te-IN' },
+  { id: 'Marathi', label: 'मराठी', speechCode: 'mr-IN' },
+];
+
 export const MockInterview: React.FC = () => {
   const { user, updateUser, language } = useApp();
 
-  const roleOptions = [
+  const defaultRoles = [
     'Frontend React Developer',
     'Python & AI Trainee',
     'Digital Marketing Associate',
@@ -39,10 +60,15 @@ export const MockInterview: React.FC = () => {
     'Customer Success Specialist',
     'Government Aptitude & General Knowledge'
   ];
-
-  const [interviewLanguage, setInterviewLanguage] = useState<'English' | 'Kannada'>(
-    language === 'Kannada' ? 'Kannada' : 'English'
+  const roleOptions = Array.from(
+    new Set([...(user?.preferredRoles || []).filter(Boolean), ...defaultRoles])
   );
+
+  const [interviewLanguage, setInterviewLanguage] = useState<MentorLanguage>(
+    language === 'Kannada' ? 'Kannada' : language === 'Hindi' ? 'Hindi' : 'English'
+  );
+  const [difficulty, setDifficulty] = useState<MentorDifficulty>('Intermediate');
+  const [isGeneratingQuestion, setIsGeneratingQuestion] = useState(false);
 
   const initialQuestions: Record<string, Record<string, string>> = {
     'Frontend React Developer': {
@@ -133,24 +159,39 @@ export const MockInterview: React.FC = () => {
     question: string;
     answer: string;
     score: number;
+    scoreExplanation?: string;
     feedback: string;
+    strengths?: string[];
+    weakAreas?: string[];
     improvedAnswer: string;
     stage: string;
+    difficulty: MentorDifficulty;
   }>>([]);
 
   const recognitionRef = useRef<any>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const submittingRef = useRef(false);
+
+  const speechCode = INTERVIEW_LANGUAGES.find(l => l.id === interviewLanguage)?.speechCode || 'en-IN';
+
+  // Reset history when authenticated user changes
+  useEffect(() => {
+    setInterviewHistory([]);
+    setQuestionCount(1);
+    setUserAnswer('');
+    setEvalError(null);
+  }, [user?.id]);
 
   // Sync question when role, stage or language changes
   useEffect(() => {
     const qMap = interviewLanguage === 'Kannada' ? initialQuestionsKannada : initialQuestions;
-    const q = qMap[selectedRole]?.[selectedStage] || qMap[roleOptions[0]]['screening'];
+    const q = qMap[selectedRole]?.[selectedStage] || qMap[defaultRoles[0]]?.[selectedStage] || initialQuestions[defaultRoles[0]]['screening'];
     setCurrentQuestion(q);
     setUserAnswer('');
-    setTimerSeconds(90);
+    setTimerSeconds(difficulty === 'Advanced' ? 120 : 90);
     setIsTimerActive(false);
-  }, [selectedRole, selectedStage, interviewLanguage]);
+  }, [selectedRole, selectedStage, interviewLanguage, difficulty]);
 
   // Timer countdown
   useEffect(() => {
@@ -170,7 +211,7 @@ export const MockInterview: React.FC = () => {
       const recognition = new SpeechRecognition();
       recognition.continuous = false;
       recognition.interimResults = false;
-      recognition.lang = interviewLanguage === 'Kannada' ? 'kn-IN' : 'en-IN';
+      recognition.lang = speechCode;
 
       recognition.onresult = (event: any) => {
         const transcript = event.results[0][0].transcript;
@@ -182,7 +223,7 @@ export const MockInterview: React.FC = () => {
       recognition.onend = () => setIsListening(false);
       recognitionRef.current = recognition;
     }
-  }, [interviewLanguage]);
+  }, [speechCode]);
 
   const toggleListening = async () => {
     setVoiceNotice(null);
@@ -269,7 +310,7 @@ export const MockInterview: React.FC = () => {
       }
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = interviewLanguage === 'Kannada' ? 'kn-IN' : 'en-IN';
+      utterance.lang = speechCode;
       utterance.rate = 1.0;
       utterance.onend = () => setIsSpeaking(false);
       utterance.onerror = () => setIsSpeaking(false);
@@ -287,7 +328,7 @@ export const MockInterview: React.FC = () => {
       }
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = interviewLanguage === 'Kannada' ? 'kn-IN' : 'en-IN';
+      utterance.lang = speechCode;
       utterance.rate = 0.95;
       utterance.onend = () => setIsSpeakingModel(null);
       utterance.onerror = () => setIsSpeakingModel(null);
@@ -296,8 +337,35 @@ export const MockInterview: React.FC = () => {
     }
   };
 
+  const handleGenerateFreshQuestion = async () => {
+    if (isGeneratingQuestion || isSubmitting) return;
+    setIsGeneratingQuestion(true);
+    setEvalError(null);
+    try {
+      const data = await generateInterviewQuestion(
+        selectedRole,
+        selectedStage,
+        questionCount,
+        interviewLanguage,
+        difficulty,
+        { skills: user?.skills || [], branch: user?.branch, education: user?.education }
+      );
+      if (data?.question) {
+        setCurrentQuestion(data.question);
+        setUserAnswer('');
+        setTimerSeconds(data.timeLimitSeconds || (difficulty === 'Advanced' ? 120 : 90));
+        setIsTimerActive(false);
+      }
+    } catch (err: any) {
+      setEvalError(err?.message || 'Could not generate a new AI question right now. Please try again.');
+    } finally {
+      setIsGeneratingQuestion(false);
+    }
+  };
+
   const handleSubmitAnswer = async () => {
-    if (!userAnswer.trim() || isSubmitting) return;
+    if (!userAnswer.trim() || isSubmitting || submittingRef.current) return;
+    submittingRef.current = true;
     setIsSubmitting(true);
     setEvalError(null);
     setIsTimerActive(false);
@@ -308,22 +376,28 @@ export const MockInterview: React.FC = () => {
         currentQuestion,
         userAnswer,
         `${selectedStage}-q${questionCount}`,
-        interviewLanguage
+        interviewLanguage,
+        difficulty,
+        { skills: user?.skills || [], branch: user?.branch, education: user?.education }
       );
 
       const entry = {
         question: currentQuestion,
         answer: userAnswer,
         score: data.score,
+        scoreExplanation: data.scoreExplanation,
         feedback: data.feedback,
+        strengths: Array.isArray(data.strengths) ? data.strengths : [],
+        weakAreas: Array.isArray(data.weakAreas) ? data.weakAreas : Array.isArray(data.improvements) ? data.improvements : [],
         improvedAnswer: data.improvedAnswer,
-        stage: selectedStage
+        stage: selectedStage,
+        difficulty,
       };
 
       setInterviewHistory(prev => [entry, ...prev]);
       setUserAnswer('');
       setQuestionCount(prev => prev + 1);
-      setTimerSeconds(90);
+      setTimerSeconds(difficulty === 'Advanced' ? 120 : 90);
 
       if (data.nextQuestion) {
         setCurrentQuestion(data.nextQuestion);
@@ -338,6 +412,7 @@ export const MockInterview: React.FC = () => {
     } catch (err: any) {
       setEvalError(err?.message || 'Failed to evaluate your answer with AI. Please try again.');
     } finally {
+      submittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -346,53 +421,57 @@ export const MockInterview: React.FC = () => {
     <div className="space-y-6 max-w-7xl mx-auto pb-16">
       
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-orange-100 text-[#FF7A00] text-xs font-bold mb-1.5">
             <Mic className="w-3.5 h-3.5" />
-            <span>AI Voice & Speech Interview Coach</span>
+            <span>AI Voice &amp; Speech Interview Coach</span>
           </div>
           <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight flex items-center gap-2">
             <span>AI Mock Interview Simulator</span>
           </h1>
           <p className="text-xs sm:text-sm text-slate-500">
-            Practice answering real employer questions via voice or text with instant scoring and STAR exemplars
+            Practice Technical, HR, and STAR interviews across Beginner, Intermediate &amp; Advanced difficulty levels with scored feedback
           </p>
         </div>
 
-        {/* Controls: Language & Role */}
-        <div className="flex items-center gap-3 self-start sm:self-auto flex-wrap">
-          <div className="flex items-center bg-slate-100 p-1 rounded-xl">
-            <button
-              type="button"
-              onClick={() => setInterviewLanguage('English')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                interviewLanguage === 'English'
-                  ? 'bg-white text-slate-900 shadow-2xs'
-                  : 'text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              English
-            </button>
-            <button
-              type="button"
-              onClick={() => setInterviewLanguage('Kannada')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                interviewLanguage === 'Kannada'
-                  ? 'bg-[#FF7A00] text-white shadow-2xs'
-                  : 'text-slate-500 hover:text-slate-800'
-              }`}
-            >
-              ಕನ್ನಡ (Kannada)
-            </button>
+        {/* Controls: Language, Difficulty & Role */}
+        <div className="flex items-center gap-2.5 self-start lg:self-auto flex-wrap">
+          <select
+            value={interviewLanguage}
+            onChange={(e) => setInterviewLanguage(e.target.value as MentorLanguage)}
+            aria-label="Interview Language"
+            className="py-2 px-3 text-xs font-bold bg-white border border-slate-200 rounded-xl outline-hidden focus:border-[#FF7A00] text-slate-800 shadow-xs cursor-pointer"
+          >
+            {INTERVIEW_LANGUAGES.map((lang) => (
+              <option key={lang.id} value={lang.id}>{lang.label}</option>
+            ))}
+          </select>
+
+          <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200/70">
+            {DIFFICULTY_LEVELS.map((lvl) => (
+              <button
+                key={lvl.id}
+                type="button"
+                onClick={() => setDifficulty(lvl.id)}
+                title={lvl.hint}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  difficulty === lvl.id
+                    ? 'bg-[#FF7A00] text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {lvl.label}
+              </button>
+            ))}
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="text-xs font-bold text-slate-500">Target Role:</span>
+            <span className="text-xs font-bold text-slate-500">Role:</span>
             <select
               value={selectedRole}
               onChange={(e) => setSelectedRole(e.target.value)}
-              className="py-2 px-3 text-xs font-bold bg-white border border-slate-200 rounded-xl outline-hidden focus:border-[#FF7A00] text-slate-800 shadow-xs cursor-pointer"
+              className="py-2 px-3 text-xs font-bold bg-white border border-slate-200 rounded-xl outline-hidden focus:border-[#FF7A00] text-slate-800 shadow-xs cursor-pointer max-w-[220px]"
             >
               {roleOptions.map((r) => (
                 <option key={r} value={r}>{r}</option>
@@ -436,22 +515,37 @@ export const MockInterview: React.FC = () => {
             
             {/* Question Card */}
             <div className="bg-gradient-to-br from-orange-50/90 via-amber-50/50 to-white p-5 rounded-2xl border border-orange-200/80 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-[10px] font-black text-[#FF7A00] uppercase tracking-wider bg-white px-2.5 py-0.5 rounded-md shadow-2xs border border-orange-100">
                     Question #{questionCount}
                   </span>
                   <span className="text-[11px] text-slate-500 font-semibold capitalize">
-                    {selectedStage} Round
+                    {selectedStage} • {difficulty}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleGenerateFreshQuestion}
+                    disabled={isGeneratingQuestion || isSubmitting}
+                    className="flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg bg-white hover:bg-orange-50 border border-orange-200 text-[#FF7A00] transition-colors cursor-pointer disabled:opacity-50"
+                    title="Generate a fresh AI interview question calibrated to this difficulty"
+                  >
+                    {isGeneratingQuestion ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    )}
+                    <span>New AI Question</span>
+                  </button>
+
                   {/* Practice Timer */}
                   <button
                     onClick={() => setIsTimerActive(!isTimerActive)}
-                    className="flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg bg-white/80 border border-slate-200 text-slate-600 hover:bg-white"
-                    title="Toggle 90s Timer"
+                    className="flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg bg-white/80 border border-slate-200 text-slate-600 hover:bg-white cursor-pointer"
+                    title="Toggle Timer"
                   >
                     <Timer className="w-3.5 h-3.5 text-[#FF7A00]" />
                     <span>{timerSeconds}s</span>
@@ -581,30 +675,70 @@ export const MockInterview: React.FC = () => {
                 key={idx}
                 className="bg-white p-5 rounded-3xl border border-slate-200/90 shadow-2xs space-y-4 animate-in fade-in"
               >
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                    Question #{interviewHistory.length - idx} • {item.stage}
+                    Question #{interviewHistory.length - idx} • {item.stage} • {item.difficulty}
                   </span>
                   <div className="flex items-center gap-1.5 bg-orange-50 border border-orange-200 px-3 py-1 rounded-full text-xs font-black text-[#FF7A00]">
                     <span>Score: {item.score} / 10</span>
                   </div>
                 </div>
 
+                {item.scoreExplanation && (
+                  <p className="text-[11px] text-slate-600 font-medium bg-orange-50/40 px-3 py-2 rounded-xl border border-orange-100">
+                    {item.scoreExplanation}
+                  </p>
+                )}
+
                 <p className="text-xs font-bold text-slate-900 italic">
                   &quot;{item.question}&quot;
                 </p>
 
                 <div className="bg-slate-50 p-3 rounded-xl border border-slate-100 text-xs text-slate-600">
-                  <strong className="text-slate-800 block mb-0.5">Your Spoken Answer:</strong>
+                  <strong className="text-slate-800 block mb-0.5">Your Answer:</strong>
                   {item.answer}
                 </div>
 
+                {item.strengths && item.strengths.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                      <span>Strengths</span>
+                    </div>
+                    <ul className="space-y-1 text-[11px] text-slate-700 bg-emerald-50/50 p-2.5 rounded-xl border border-emerald-100">
+                      {item.strengths.map((s, sIdx) => (
+                        <li key={sIdx} className="flex items-start gap-1.5">
+                          <span className="text-emerald-600 font-bold">•</span>
+                          <span>{s}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {item.weakAreas && item.weakAreas.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold text-amber-700 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Weak Areas to Improve</span>
+                    </div>
+                    <ul className="space-y-1 text-[11px] text-slate-700 bg-amber-50/60 p-2.5 rounded-xl border border-amber-200/70">
+                      {item.weakAreas.map((w, wIdx) => (
+                        <li key={wIdx} className="flex items-start gap-1.5">
+                          <span className="text-amber-600 font-bold">•</span>
+                          <span>{w}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
                 <div className="space-y-1.5">
                   <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                    <span>AI Feedback & Coaching:</span>
+                    <TrendingUp className="w-3.5 h-3.5 text-[#FF7A00]" />
+                    <span>Detailed Coaching Feedback:</span>
                   </div>
-                  <p className="text-xs text-slate-700 leading-relaxed bg-emerald-50/60 p-3 rounded-xl border border-emerald-100">
+                  <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200/70">
                     {item.feedback}
                   </p>
                 </div>
@@ -613,12 +747,12 @@ export const MockInterview: React.FC = () => {
                   <div className="flex items-center justify-between">
                     <div className="text-xs font-bold text-[#0284C7] flex items-center gap-1.5">
                       <Sparkles className="w-3.5 h-3.5" />
-                      <span>Model STAR Exemplar Answer:</span>
+                      <span>Stronger STAR Exemplar Answer:</span>
                     </div>
 
                     <button
                       onClick={() => speakModelAnswer(item.improvedAnswer, idx)}
-                      className="text-[10px] text-[#0284C7] hover:underline flex items-center gap-1 font-semibold"
+                      className="text-[10px] text-[#0284C7] hover:underline flex items-center gap-1 font-semibold cursor-pointer"
                     >
                       {isSpeakingModel === idx ? <VolumeX className="w-3 h-3 text-red-500" /> : <Volume1 className="w-3 h-3" />}
                       <span>{isSpeakingModel === idx ? 'Stop' : 'Listen'}</span>

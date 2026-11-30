@@ -23,6 +23,7 @@ import {
 import { useApp } from '../../context/AppContext';
 import { InternshipRecommendation, Job } from '../../types';
 import { openExternalUrl } from '../../utils/navigation';
+import { OnDemandEligibilityChecker } from '../jobs/OnDemandEligibilityChecker';
 
 interface RecommendedForYouProps {
   compact?: boolean;
@@ -459,105 +460,50 @@ export const RecommendedForYou: React.FC<RecommendedForYouProps> = ({ compact = 
                     </div>
                   </div>
 
-                  {/* Eligibility Criteria & Missing Qualifications */}
-                  <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 px-3 py-2 rounded-xl border border-slate-200/70 dark:border-slate-700 space-y-1">
-                    <div>
-                      <span className="font-bold text-slate-800 dark:text-slate-100">Eligibility: </span>
-                      <span>{rec.eligibility}</span>
-                    </div>
-                    {rec.missingQualifications && rec.missingQualifications.length > 0 && (
-                      <div className="pt-1 border-t border-slate-100 dark:border-slate-700 text-[10px] text-amber-700 dark:text-amber-300 space-y-0.5">
-                        <span className="font-bold block">Missing Qualifications / Gaps:</span>
-                        {rec.missingQualifications.map((gap, gIdx) => (
-                          <div key={gIdx} className="flex items-start gap-1">
-                            <span>•</span>
-                            <span>{gap}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                  {/* Eligibility Box */}
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 px-3 py-2.5 rounded-xl border border-slate-200/70 dark:border-slate-700">
+                    <span className="font-bold text-slate-800 dark:text-slate-100">Eligibility: </span>
+                    <span>{rec.eligibility}</span>
                   </div>
 
-                  {/* Why this internship matches the student */}
-                  <div className="p-3 rounded-xl bg-orange-50/70 dark:bg-orange-950/25 border border-orange-200/70 dark:border-orange-900/50 space-y-2">
-                    <div className="text-[11px] font-bold text-[#E06900] dark:text-orange-300 flex items-center gap-1">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Why this matches you</span>
-                    </div>
-                    <p className="text-[11px] text-slate-700 dark:text-slate-200 leading-relaxed">
-                      {rec.matchReason}
-                    </p>
+                  {/* On-Demand Check Eligibility Button & Result Card */}
+                  <OnDemandEligibilityChecker
+                    opportunity={{
+                      id: rec.jobId || rec.internshipId,
+                      title: rec.title,
+                      company: rec.companyName,
+                      requirements: [
+                        rec.requiredSkills.length > 0
+                          ? `Required Skills: ${rec.requiredSkills.join(', ')}`
+                          : '',
+                        jobs.find((j) => j.id === (rec.jobId || rec.internshipId))?.description ||
+                          `${rec.workMode} · ${rec.duration}`,
+                      ]
+                        .filter(Boolean)
+                        .join('\n'),
+                      eligibility: rec.eligibility || 'Not specified',
+                    }}
+                    compact
+                  />
 
-                    {/* Weighted Score Breakdown (40/25/20/10/5) */}
-                    <div className="grid grid-cols-5 gap-1.5 pt-1 text-center">
-                      {[
-                        { label: 'Skills 40%', val: rec.breakdown.skillsScore },
-                        { label: 'Interest 25%', val: rec.breakdown.interestScore },
-                        { label: 'Edu 20%', val: rec.breakdown.educationScore },
-                        { label: 'Goal 10%', val: rec.breakdown.careerGoalScore },
-                        { label: 'Loc 5%', val: rec.breakdown.locationPreferenceScore },
-                      ].map((metric) => (
-                        <div
-                          key={metric.label}
-                          className="bg-white/90 dark:bg-slate-800 rounded-lg py-1 px-1 border border-orange-100 dark:border-slate-700"
-                        >
-                          <div className="text-[10px] font-black text-slate-800 dark:text-white">
-                            {metric.val}%
-                          </div>
-                          <div className="text-[9px] text-slate-500 dark:text-slate-400 truncate">
-                            {metric.label}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Required Skills: Matched vs Missing */}
-                  <div className="space-y-1.5">
-                    <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 block">
-                      Required Skills ({rec.matchedSkills.length}/{rec.requiredSkills.length} matched):
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {rec.requiredSkills.map((skill, idx) => {
-                        const isMatched = rec.matchedSkills.includes(skill);
-                        return (
+                  {/* Required Skills */}
+                  {rec.requiredSkills.length > 0 && (
+                    <div className="space-y-1.5">
+                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 block">
+                        Required Skills:
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {rec.requiredSkills.map((skill, idx) => (
                           <span
                             key={`${skill}-${idx}`}
-                            className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2.5 py-0.5 rounded-lg border ${
-                              isMatched
-                                ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                                : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-                            }`}
+                            className="inline-flex items-center text-[10px] font-semibold px-2.5 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
                           >
-                            {isMatched ? (
-                              <CheckCircle2 className="w-2.5 h-2.5" />
-                            ) : (
-                              <AlertCircle className="w-2.5 h-2.5" />
-                            )}
-                            <span>{skill}</span>
+                            {skill}
                           </span>
-                        );
-                      })}
-                    </div>
-
-                    {/* Per-Internship Quick Learning Suggestion if missing skills exist */}
-                    {rec.missingSkills.length > 0 && rec.suggestedResources.length > 0 && (
-                      <div className="pt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                        <span className="font-bold text-amber-700 dark:text-amber-300">Bridge Gap:</span>
-                        {rec.suggestedResources.slice(0, 2).map((res, rIdx) => (
-                          <button
-                            key={rIdx}
-                            type="button"
-                            onClick={() => handleOpenCourse(res.courseId, res.resourceUrl)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 text-[#0284C7] dark:text-sky-300 border border-sky-200 dark:border-sky-800 font-semibold cursor-pointer"
-                          >
-                            <BookOpen className="w-2.5 h-2.5" />
-                            <span className="truncate max-w-[180px]">{res.courseTitle}</span>
-                          </button>
                         ))}
                       </div>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Action Footer */}

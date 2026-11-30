@@ -20,11 +20,19 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isAdmin() {
+    function isAdminEmail() {
       return isSignedIn() &&
-        request.auth.token.admin == true &&
+        'email' in request.auth.token &&
+        'email_verified' in request.auth.token &&
         request.auth.token.email == 'sanjivsanju017@gmail.com' &&
         request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isAdminEmail() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
     }
 
     function isEmployerOrCollege() {
@@ -54,25 +62,31 @@ service cloud.firestore {
     function isValidUser(data) {
       return data.keys().hasAll(['uid', 'role', 'email', 'createdAt']) &&
         data.keys().hasOnly([
-          'uid', 'name', 'email', 'phone', 'role', 'college', 'institution', 'education',
-          'course', 'studyYear', 'department', 'branch', 'rollNumber', 'cgpa', 'graduationYear',
-          'collegeAisheCode', 'collegeWebsite', 'accreditation', 'companyName', 'designation',
-          'industry', 'companyWebsite', 'cinOrRegistrationNumber', 'currentRole', 'yearsOfExperience',
-          'location', 'preferredLocation', 'workModePreference', 'age', 'skills', 'nonTechnicalSkills',
-          'interests', 'preferredRoles', 'preferredDomain', 'careerGoals', 'githubUrl', 'linkedinUrl',
-          'portfolioUrl', 'resumeFileName', 'resumeUpdatedAt', 'profileUpdatedAt', 'photoUrl',
+          'uid', 'id', 'name', 'displayName', 'email', 'phone', 'role', 'college', 'collegeId',
+          'institution', 'education', 'course', 'studyYear', 'department', 'branch', 'rollNumber',
+          'cgpa', 'graduationYear', 'collegeAisheCode', 'collegeWebsite', 'accreditation',
+          'companyName', 'designation', 'industry', 'companyWebsite', 'cinOrRegistrationNumber',
+          'currentRole', 'yearsOfExperience', 'location', 'preferredLocation', 'workModePreference',
+          'coordinates', 'age', 'skills', 'nonTechnicalSkills', 'interests', 'preferredRoles',
+          'preferredDomain', 'careerGoals', 'githubUrl', 'linkedinUrl', 'portfolioUrl',
+          'resumeFileName', 'resumeText', 'resumeUpdatedAt', 'profileUpdatedAt', 'photoUrl',
           'streakDays', 'xpPoints', 'badges', 'savedJobIds', 'enrolledCourses', 'projects',
-          'createdAt', 'updatedAt'
+          'isVerified', 'verificationStatus', 'verificationEvidence', 'adminLevel',
+          'provider', 'lastLoginAt', 'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
-        (!('name' in data) || (data.name is string && data.name.size() > 0 && data.name.size() <= 100)) &&
+        isValidStringOpt(data, 'id', 128) &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 120)) &&
+        isValidStringOpt(data, 'displayName', 120) &&
         data.email is string && data.email.size() > 0 && data.email.size() <= 160 &&
         data.role in ['student', 'recruiter', 'experienced', 'college', 'admin'] &&
-        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+        ((data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64) || data.createdAt is timestamp) &&
         isValidTimestampOpt(data, 'updatedAt') &&
         isValidTimestampOpt(data, 'profileUpdatedAt') &&
+        isValidTimestampOpt(data, 'lastLoginAt') &&
         isValidStringOpt(data, 'phone', 32) &&
         isValidStringOpt(data, 'college', 200) &&
+        isValidStringOpt(data, 'collegeId', 128) &&
         isValidStringOpt(data, 'institution', 200) &&
         isValidStringOpt(data, 'education', 200) &&
         isValidStringOpt(data, 'course', 160) &&
@@ -92,15 +106,22 @@ service cloud.firestore {
         isValidStringOpt(data, 'yearsOfExperience', 64) &&
         isValidStringOpt(data, 'location', 160) &&
         isValidStringOpt(data, 'preferredLocation', 160) &&
-        (!('workModePreference' in data) || data.workModePreference in ['Online', 'Offline', 'Hybrid', 'Any']) &&
+        (!('workModePreference' in data) || data.workModePreference in ['Online', 'Offline', 'Hybrid', 'Any', '']) &&
+        (!('coordinates' in data) || data.coordinates is map) &&
         isValidStringOpt(data, 'preferredDomain', 160) &&
         isValidStringOpt(data, 'careerGoals', 500) &&
         isValidStringOpt(data, 'githubUrl', 300) &&
         isValidStringOpt(data, 'linkedinUrl', 300) &&
         isValidStringOpt(data, 'portfolioUrl', 300) &&
         isValidStringOpt(data, 'resumeFileName', 200) &&
+        isValidStringOpt(data, 'resumeText', 150000) &&
         isValidTimestampOpt(data, 'resumeUpdatedAt') &&
-        isValidStringOpt(data, 'photoUrl', 1000) &&
+        isValidStringOpt(data, 'photoUrl', 4096) &&
+        (!('isVerified' in data) || data.isVerified is bool) &&
+        (!('verificationStatus' in data) || data.verificationStatus in ['pending', 'verified', 'rejected']) &&
+        isValidStringOpt(data, 'verificationEvidence', 300) &&
+        isValidStringOpt(data, 'adminLevel', 64) &&
+        isValidStringOpt(data, 'provider', 64) &&
         (!('cgpa' in data) || (data.cgpa is string && data.cgpa.size() <= 20) || (data.cgpa is number && data.cgpa >= 0 && data.cgpa <= 100)) &&
         (!('graduationYear' in data) || (data.graduationYear is string && data.graduationYear.size() <= 16) || (data.graduationYear is number && data.graduationYear >= 1950 && data.graduationYear <= 2100)) &&
         (!('age' in data) || (data.age is number && data.age >= 13 && data.age <= 120)) &&
@@ -207,10 +228,61 @@ service cloud.firestore {
         isValidStringOpt(data, 'createdAt', 64);
     }
 
+    function isValidMentorChatSession(data, userId, sessionId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'language', 'messages', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'title', 'language', 'focusMode', 'messages', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == sessionId &&
+        data.userId is string && data.userId == userId &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 140 &&
+        data.language in ['English', 'Kannada', 'Hindi', 'Tamil', 'Telugu', 'Marathi'] &&
+        (!('focusMode' in data) || data.focusMode in ['guidance', 'resume', 'interview', 'communication', 'career-path']) &&
+        data.messages is list && data.messages.size() <= 60 &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64 &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidStudentModeWorkspace(data, userId) {
+      return data.keys().hasAll(['userId', 'savedProjects', 'savedHackathons', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'savedProjects', 'savedHackathons', 'updatedAt']) &&
+        data.userId is string && data.userId == userId &&
+        data.savedProjects is list && data.savedProjects.size() <= 30 &&
+        data.savedHackathons is list && data.savedHackathons.size() <= 40 &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidStudentModeHistory(data, userId) {
+      return data.keys().hasAll(['userId', 'recommendationHistory', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'recommendationHistory', 'updatedAt']) &&
+        data.userId is string && data.userId == userId &&
+        data.recommendationHistory is list && data.recommendationHistory.size() <= 10 &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidCareerGuidanceProfile(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'profileSignature', 'completedTaskIds', 'learnedSkills', 'practicedQuestionIds', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'profileSignature', 'selectedCareerId', 'selectedCareerTitle',
+          'completedTaskIds', 'learnedSkills', 'practicedQuestionIds',
+          'analysis', 'careerPlansById', 'updatedAt'
+        ]) &&
+        data.userId is string && data.userId == userId &&
+        data.profileSignature is string && data.profileSignature.size() <= 1024 &&
+        isValidStringOpt(data, 'selectedCareerId', 128) &&
+        isValidStringOpt(data, 'selectedCareerTitle', 200) &&
+        isValidStringListOpt(data, 'completedTaskIds', 120) &&
+        isValidStringListOpt(data, 'learnedSkills', 80) &&
+        isValidStringListOpt(data, 'practicedQuestionIds', 120) &&
+        (!('analysis' in data) || data.analysis == null || data.analysis is map) &&
+        (!('careerPlansById' in data) || data.careerPlansById is map) &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
     // User profiles - private PII isolation; users cannot select admin on signup or edit their own role field
     match /users/{userId} {
       allow get: if isOwner(userId) || isAdmin();
-      allow list: if isAdmin();
+      allow list: if isAdminEmail();
       allow create: if isOwner(userId) &&
         isValidId(userId) &&
         isValidUser(request.resource.data) &&
@@ -218,20 +290,30 @@ service cloud.firestore {
         (!('updatedAt' in request.resource.data) || !(request.resource.data.updatedAt is timestamp) || request.resource.data.updatedAt == request.time) &&
         (!('profileUpdatedAt' in request.resource.data) || (request.resource.data.profileUpdatedAt is timestamp && request.resource.data.profileUpdatedAt == request.time)) &&
         (!('resumeUpdatedAt' in request.resource.data) || !(request.resource.data.resumeUpdatedAt is timestamp) || request.resource.data.resumeUpdatedAt == request.time) &&
-        (request.resource.data.role in ['student', 'recruiter', 'experienced'] || isAdmin());
+        (
+          isAdmin() ||
+          (
+            request.resource.data.role in ['student', 'recruiter', 'experienced'] &&
+            !request.resource.data.keys().hasAny(['isVerified', 'verificationStatus', 'verificationEvidence', 'adminLevel'])
+          )
+        );
       allow update: if (isOwner(userId) || isAdmin()) &&
         isValidId(userId) &&
         isValidUser(request.resource.data) &&
-        request.resource.data.uid == resource.data.uid &&
-        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.uid == userId &&
+        (!('uid' in resource.data) || request.resource.data.uid == resource.data.uid) &&
+        (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
         (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['updatedAt']) || !(request.resource.data.updatedAt is timestamp) || request.resource.data.updatedAt == request.time) &&
         (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['profileUpdatedAt']) || (request.resource.data.profileUpdatedAt is timestamp && request.resource.data.profileUpdatedAt == request.time)) &&
         (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['resumeUpdatedAt']) || (request.resource.data.resumeUpdatedAt is timestamp && request.resource.data.resumeUpdatedAt == request.time) || (request.resource.data.resumeUpdatedAt is string && request.resource.data.resumeUpdatedAt == '')) &&
         (
           isAdmin() ||
           (
-            request.resource.data.role == resource.data.role &&
-            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'uid', 'createdAt'])
+            (!('role' in resource.data) || request.resource.data.role == resource.data.role) &&
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'role', 'uid', 'createdAt',
+              'isVerified', 'verificationStatus', 'verificationEvidence', 'adminLevel'
+            ])
           )
         );
       allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -259,7 +341,7 @@ service cloud.firestore {
       // Strictly private user certificates (earned & uploaded) isolated per authenticated UID
       match /certificates/{certificateId} {
         allow get: if isValidId(certificateId) && (isOwner(userId) || isAdmin());
-        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdmin();
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdminEmail();
         allow create: if isOwner(userId) &&
           isValidId(certificateId) &&
           isValidUserCertificate(request.resource.data, userId, certificateId);
@@ -270,20 +352,69 @@ service cloud.firestore {
           request.resource.data.id == resource.data.id;
         allow delete: if isValidId(certificateId) && (isOwner(userId) || isAdmin());
       }
+
+      // Strictly private AI Career Mentor chat history isolated per authenticated UID
+      match /mentorChats/{sessionId} {
+        allow get: if isValidId(sessionId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isAdminEmail();
+        allow create: if isOwner(userId) &&
+          isValidId(sessionId) &&
+          isValidMentorChatSession(request.resource.data, userId, sessionId);
+        allow update: if isOwner(userId) &&
+          isValidId(sessionId) &&
+          isValidMentorChatSession(request.resource.data, userId, sessionId) &&
+          request.resource.data.userId == resource.data.userId &&
+          request.resource.data.id == resource.data.id &&
+          (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt);
+        allow delete: if isValidId(sessionId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Strictly private Student Mode saved projects, hackathons, and recommendation history isolated per UID
+      match /studentMode/{docId} {
+        allow get: if (isOwner(userId) || isAdmin()) && docId in ['workspace', 'history'];
+        allow list: if false;
+        allow create: if isOwner(userId) && (
+          (docId == 'workspace' && isValidStudentModeWorkspace(request.resource.data, userId)) ||
+          (docId == 'history' && isValidStudentModeHistory(request.resource.data, userId))
+        );
+        allow update: if isOwner(userId) &&
+          request.resource.data.userId == resource.data.userId && (
+          (docId == 'workspace' && isValidStudentModeWorkspace(request.resource.data, userId)) ||
+          (docId == 'history' && isValidStudentModeHistory(request.resource.data, userId))
+        );
+        allow delete: if (isOwner(userId) || isAdmin()) && docId in ['workspace', 'history'];
+      }
+
+      // Strictly private AI Personalized Career Guidance state isolated per authenticated UID
+      match /careerGuidance/{docId} {
+        allow get: if (isOwner(userId) || isAdmin()) && docId == 'profile';
+        allow list: if false;
+        allow create: if isOwner(userId) &&
+          docId == 'profile' &&
+          isValidCareerGuidanceProfile(request.resource.data, userId);
+        allow update: if isOwner(userId) &&
+          docId == 'profile' &&
+          request.resource.data.userId == resource.data.userId &&
+          isValidCareerGuidanceProfile(request.resource.data, userId);
+        allow delete: if (isOwner(userId) || isAdmin()) && docId == 'profile';
+      }
     }
 
-    // Admin registry and admin-only data - strictly requires verified Firebase custom claim (admin: true)
+    // Admin registry and admin-only data - restricted to verified admin
     match /admins/{adminId} {
-      allow read, write: if isAdmin();
+      allow get, write: if isAdmin();
+      allow list: if isAdminEmail();
     }
 
     match /adminData/{docId} {
-      allow read, write: if isAdmin();
+      allow get, write: if isAdmin();
+      allow list: if isAdminEmail();
     }
 
     // Jobs catalog - read for signed-in users, write restricted to verified recruiters, colleges & admin
     match /jobs/{jobId} {
-      allow get, list: if isSignedIn();
+      allow get: if isSignedIn();
+      allow list: if isSignedIn() && (resource.data.isVerified == true || isAdminEmail());
       allow create, update: if isValidId(jobId) &&
         (isAdmin() || isEmployerOrCollege()) &&
         isValidJob(request.resource.data) &&
@@ -291,9 +422,10 @@ service cloud.firestore {
       allow delete: if isValidId(jobId) && (isAdmin() || isEmployerOrCollege());
     }
 
-    // Genuine Internships collection - read for signed-in users, write restricted to admin & recruiters/colleges
+    // Genuine Internships collection - verified listings readable by signed-in users, write restricted to admin & recruiters/colleges
     match /internships/{internshipId} {
-      allow get, list: if isSignedIn();
+      allow get: if isSignedIn();
+      allow list: if isSignedIn() && (resource.data.verifiedStatus == 'Verified' || isAdminEmail());
       allow create, update: if isValidId(internshipId) &&
         (isAdmin() || isEmployerOrCollege()) &&
         isValidInternship(request.resource.data) &&
@@ -303,7 +435,8 @@ service cloud.firestore {
 
     // Job applications - candidate can read/create their own, admin can manage
     match /applications/{applicationId} {
-      allow get, list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow get: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdminEmail());
       allow create: if isSignedIn() &&
         isValidId(applicationId) &&
         isValidApplication(request.resource.data) &&
@@ -319,7 +452,8 @@ service cloud.firestore {
 
     // Data sync logs - readable and writable only by admin
     match /dataSyncLogs/{logId} {
-      allow read, write: if isAdmin();
+      allow get, write: if isAdmin();
+      allow list: if isAdminEmail();
     }
 
     // Health check connection test document

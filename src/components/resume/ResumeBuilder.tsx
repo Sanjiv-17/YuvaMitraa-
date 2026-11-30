@@ -125,9 +125,10 @@ Mumbai University | Aggregate: 82%`
 ];
 
 export const ResumeBuilder: React.FC = () => {
-  const { user, updateUser, authToken, courses, setSelectedCourseForPlayer, setActiveTab } = useApp();
+  const { user, updateUser, authToken, courses, jobs, setSelectedCourseForPlayer, setActiveTab } = useApp();
 
   const [targetRole, setTargetRole] = useState(user?.preferredRoles?.[0] || 'Frontend React Developer / Intern');
+  const [selectedJobId, setSelectedJobId] = useState<string>('');
   const [resumeText, setResumeText] = useState(user?.resumeText || '');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isSavingResume, setIsSavingResume] = useState(false);
@@ -344,11 +345,25 @@ export const ResumeBuilder: React.FC = () => {
   };
 
   const handleRunATSCheck = async () => {
+    if (isAnalyzing) return;
     setIsAnalyzing(true);
     setResumeError(null);
     setProfileSyncedNotice(null);
     try {
-      const data = await reviewResumeWithATS(resumeText, targetRole);
+      const matchedJob = selectedJobId ? jobs.find((j) => j.id === selectedJobId) || null : null;
+      const selectedJobPayload = matchedJob
+        ? {
+            id: matchedJob.id,
+            title: matchedJob.title,
+            company: matchedJob.company,
+            location: matchedJob.location,
+            requiredSkills: matchedJob.requiredSkills,
+            eligibility: matchedJob.eligibility,
+            description: matchedJob.description,
+          }
+        : null;
+
+      const data = await reviewResumeWithATS(resumeText, targetRole, selectedJobPayload);
       setAtsResult(data);
       const currentBadges = user?.badges || [];
       updateUser({
@@ -674,19 +689,48 @@ export const ResumeBuilder: React.FC = () => {
         <div className="lg:col-span-7 space-y-4">
           <div className="bg-white p-5 rounded-3xl border border-slate-200/80 shadow-xs space-y-4">
             
-            {/* Target Role Field */}
-            <div>
-              <label className="text-xs font-bold text-slate-700 block mb-1">
-                Target Job Role for Evaluation:
-              </label>
-              <div className="relative flex items-center">
+            {/* Target Role & Optional Verified Opportunity Suitability Selector */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-bold text-slate-700 block mb-1">
+                  Target Job Role for Evaluation:
+                </label>
                 <input
                   type="text"
                   value={targetRole}
                   onChange={(e) => setTargetRole(e.target.value)}
-                  placeholder="e.g. Frontend React Developer, Python Intern, Data Analyst..."
+                  placeholder="e.g. Frontend React Developer, Python Intern..."
                   className="w-full px-3.5 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl outline-hidden focus:border-[#FF7A00] focus:bg-white text-slate-800 font-semibold transition-all"
                 />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-700 block mb-1">
+                  Evaluate Fit for a Verified Opening (Optional):
+                </label>
+                <select
+                  value={selectedJobId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedJobId(id);
+                    const picked = jobs.find((j) => j.id === id);
+                    if (picked) {
+                      setTargetRole(`${picked.title} at ${picked.company}`);
+                    }
+                  }}
+                  className="w-full px-3 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl outline-hidden focus:border-[#FF7A00] focus:bg-white text-slate-800 font-semibold transition-all cursor-pointer"
+                >
+                  <option value="">
+                    {jobs.length > 0
+                      ? 'General role review (or pick a live verified opening)'
+                      : 'No live verified openings loaded right now'}
+                  </option>
+                  {jobs.slice(0, 30).map((j) => (
+                    <option key={j.id} value={j.id}>
+                      {j.title} — {j.company} ({j.location})
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -900,6 +944,54 @@ export const ResumeBuilder: React.FC = () => {
                 </div>
               </div>
 
+              {/* Job Suitability Evaluation Card (when a verified opening is selected) */}
+              {atsResult.jobSuitability && (
+                <div className={`p-4 rounded-2xl border space-y-2.5 ${
+                  atsResult.jobSuitability.verdict === 'Suitable'
+                    ? 'bg-emerald-50/70 border-emerald-200'
+                    : atsResult.jobSuitability.verdict === 'Partially Suitable'
+                    ? 'bg-amber-50/70 border-amber-200'
+                    : 'bg-red-50/70 border-red-200'
+                }`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
+                        Selected Job Suitability Verdict
+                      </span>
+                      <span className={`text-sm font-black ${
+                        atsResult.jobSuitability.verdict === 'Suitable'
+                          ? 'text-emerald-700'
+                          : atsResult.jobSuitability.verdict === 'Partially Suitable'
+                          ? 'text-amber-800'
+                          : 'text-red-700'
+                      }`}>
+                        {atsResult.jobSuitability.verdict}
+                      </span>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-xs font-black text-slate-900">
+                      {atsResult.jobSuitability.matchScore}% Fit
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    {atsResult.jobSuitability.whySuitableOrNot}
+                  </p>
+                  {atsResult.jobSuitability.skillsToImprove?.length > 0 && (
+                    <div className="pt-1">
+                      <span className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                        Skills to Build for Better Eligibility:
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {atsResult.jobSuitability.skillsToImprove.map((sk, i) => (
+                          <span key={i} className="text-[11px] bg-white border border-slate-200 text-slate-800 px-2 py-0.5 rounded-md font-semibold">
+                            {sk}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Suggested Professional Headline */}
               {atsResult.rewrittenHeadline && (
                 <div className="bg-sky-50/70 p-3.5 rounded-2xl border border-sky-200">
@@ -911,6 +1003,48 @@ export const ResumeBuilder: React.FC = () => {
                   </p>
                 </div>
               )}
+
+              {/* Technical, Soft & Weak Skills Breakdown */}
+              {(atsResult.technicalSkills?.length || atsResult.softSkills?.length || atsResult.weakSkills?.length) ? (
+                <div className="space-y-2.5">
+                  {atsResult.technicalSkills && atsResult.technicalSkills.length > 0 && (
+                    <div>
+                      <span className="text-[11px] font-bold text-slate-700 block mb-1">Technical Skills Extracted:</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {atsResult.technicalSkills.slice(0, 16).map((sk, i) => (
+                          <span key={i} className="text-[11px] bg-sky-50 text-sky-900 border border-sky-200 px-2 py-0.5 rounded-md font-medium">
+                            {sk}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {atsResult.softSkills && atsResult.softSkills.length > 0 && (
+                    <div>
+                      <span className="text-[11px] font-bold text-slate-700 block mb-1">Soft Skills Extracted:</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {atsResult.softSkills.slice(0, 10).map((sk, i) => (
+                          <span key={i} className="text-[11px] bg-emerald-50 text-emerald-900 border border-emerald-200 px-2 py-0.5 rounded-md font-medium">
+                            {sk}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {atsResult.weakSkills && atsResult.weakSkills.length > 0 && (
+                    <div>
+                      <span className="text-[11px] font-bold text-slate-700 block mb-1">Weak / Under-Evidenced Skills:</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {atsResult.weakSkills.slice(0, 8).map((sk, i) => (
+                          <span key={i} className="text-[11px] bg-orange-50 text-orange-900 border border-orange-200 px-2 py-0.5 rounded-md font-medium">
+                            {sk}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : null}
 
               {/* Missing Keywords (Click to 1-Tap Add to Resume & Profile) */}
               <div className="space-y-2">

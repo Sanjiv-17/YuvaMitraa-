@@ -202,6 +202,7 @@ const USER_SCOPED_CACHE_PREFIXES = [
   'ym_bookmarked_courses_',
   'ym_solved_problems_',
   'ym_chat_sessions_',
+  'ym_student_mode_',
 ];
 
 function purgeUserPrivateBrowserCaches(includeAuthToken: boolean) {

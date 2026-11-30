@@ -312,13 +312,17 @@ export async function signInWithGoogle(): Promise<UserCredential | { user: Googl
     const result = await signInWithPopup(auth, googleProvider);
     return result;
   } catch (err: any) {
-    // If popup is blocked by iframe or browser, fallback to signInWithRedirect
+    const errMsg = String(err?.message || '').toLowerCase();
+    // If popup is blocked or unsupported on mobile browsers, fall back to signInWithRedirect
     if (
-      err.code === 'auth/popup-blocked' ||
-      err.code === 'auth/cancelled-popup-request' ||
-      (err.message && err.message.toLowerCase().includes('popup blocked'))
+      err?.code === 'auth/popup-blocked' ||
+      err?.code === 'auth/cancelled-popup-request' ||
+      err?.code === 'auth/operation-not-supported-in-this-environment' ||
+      errMsg.includes('popup blocked') ||
+      errMsg.includes('popup_blocked') ||
+      errMsg.includes('unable to establish a connection')
     ) {
-      console.warn('Popup blocked, falling back to signInWithRedirect:', err.code);
+      console.warn('Popup blocked or unavailable on this browser, falling back to signInWithRedirect:', err?.code);
       try {
         sessionStorage.setItem('ym_google_redirect_pending', '1');
       } catch {}
@@ -327,7 +331,7 @@ export async function signInWithGoogle(): Promise<UserCredential | { user: Googl
     }
 
     // Correct auth/configuration-not-found: Seamlessly authenticate via direct Google OAuth
-    if (err.code === 'auth/configuration-not-found') {
+    if (err?.code === 'auth/configuration-not-found') {
       console.info('auth/configuration-not-found intercepted. Activating Google OAuth client fallback...');
       const oauthResult = await signInWithGoogleOAuth();
       return oauthResult;
@@ -673,6 +677,70 @@ async function getUserDocViaRest(uid: string): Promise<{ exists: boolean; data: 
   return { exists: true, data: fromFirestoreFields(json.fields) };
 }
 
+function isPermissionDeniedError(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return code === 'permission-denied' || msg.includes('missing or insufficient permissions') || msg.includes('permission_denied');
+}
+
+async function runFirestoreQueryViaRest(
+  parentRelativePath: string,
+  collectionId: string,
+  fieldPath: string,
+  stringValue: string,
+  limit: number = 100,
+  forceTokenRefresh: boolean = false
+): Promise<Record<string, any>[]> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return [];
+
+  const execute = async (refresh: boolean): Promise<Response> => {
+    const idToken = await currentUser.getIdToken(refresh);
+    const parentSegment = parentRelativePath ? `/${parentRelativePath.replace(/^\/+|\/+$/g, '')}` : '';
+    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents${parentSegment}:runQuery`;
+    return fetchWithTimeout(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath },
+              op: 'EQUAL',
+              value: { stringValue },
+            },
+          },
+          limit,
+        },
+      }),
+    });
+  };
+
+  let res = await execute(forceTokenRefresh);
+  if ((res.status === 401 || res.status === 403) && !forceTokenRefresh) {
+    res = await execute(true);
+  }
+  if (res.status === 404) return [];
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const err: any = new Error(
+      errBody?.error?.message || `Firestore REST runQuery ${collectionId} failed (${res.status})`
+    );
+    if (res.status === 403) err.code = 'permission-denied';
+    throw err;
+  }
+
+  const rows = await res.json();
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .filter((row: any) => row?.document?.fields)
+    .map((row: any) => fromFirestoreFields(row.document.fields));
+}
+
 function normalizeUserDocumentTimestamps(data: any): any {
   if (!data || typeof data !== 'object') return data;
   const out = { ...data };
@@ -688,10 +756,12 @@ async function commitWithServerTimestampsViaRest(
   relativeDocPath: string,
   payload: Record<string, any>,
   serverTimestampFields: string[],
-  updateMaskKeys?: string[]
+  updateMaskKeys?: string[],
+  isPartialUpdate: boolean = false,
+  forceTokenRefresh: boolean = false
 ): Promise<{ commitTime: string; timestamps: Record<string, string> }> {
-  if (!auth.currentUser) throw new Error('Not signed in');
-  const idToken = await auth.currentUser.getIdToken();
+  const currentUser = auth.currentUser;
+  if (!currentUser) throw new Error('Not signed in');
   const dbPath = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
   const commitUrl = `https://firestore.googleapis.com/v1/${dbPath}:commit`;
 
@@ -702,35 +772,58 @@ async function commitWithServerTimestampsViaRest(
     }
   }
 
-  const write: Record<string, any> = {
-    update: {
-      name: `${dbPath}/${relativeDocPath}`,
-      fields: toFirestoreFields(cleanPayload),
-    },
-    updateTransforms: serverTimestampFields.map((fieldPath) => ({
-      fieldPath,
-      setToServerValue: 'REQUEST_TIME',
-    })),
-  };
+  const cleanMaskPaths = (updateMaskKeys || []).filter((k) => !serverTimestampFields.includes(k));
+  const fieldTransforms = serverTimestampFields.map((fieldPath) => ({
+    fieldPath,
+    setToServerValue: 'REQUEST_TIME',
+  }));
 
-  if (updateMaskKeys && updateMaskKeys.length > 0) {
-    write.updateMask = {
-      fieldPaths: updateMaskKeys.filter((k) => !serverTimestampFields.includes(k)),
+  let write: Record<string, any>;
+  if (isPartialUpdate && cleanMaskPaths.length === 0) {
+    // Transform-only write: never send an unmasked empty `update` which would overwrite the whole document
+    write = {
+      transform: {
+        document: `${dbPath}/${relativeDocPath}`,
+        fieldTransforms,
+      },
     };
+  } else {
+    write = {
+      update: {
+        name: `${dbPath}/${relativeDocPath}`,
+        fields: toFirestoreFields(cleanPayload),
+      },
+      updateTransforms: fieldTransforms,
+    };
+    if (isPartialUpdate) {
+      write.updateMask = {
+        fieldPaths: cleanMaskPaths,
+      };
+    }
   }
 
-  const res = await fetchWithTimeout(commitUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ writes: [write] }),
-  });
+  const executeCommit = async (refresh: boolean): Promise<Response> => {
+    const idToken = await currentUser.getIdToken(refresh);
+    return fetchWithTimeout(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ writes: [write] }),
+    });
+  };
+
+  let res = await executeCommit(forceTokenRefresh);
+  if ((res.status === 401 || res.status === 403) && !forceTokenRefresh) {
+    res = await executeCommit(true);
+  }
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody?.error?.message || `Firestore REST commit failed (${res.status})`);
+    const err: any = new Error(errBody?.error?.message || `Firestore REST commit failed (${res.status})`);
+    if (res.status === 403) err.code = 'permission-denied';
+    throw err;
   }
 
   const json = await res.json().catch(() => ({}));
@@ -751,13 +844,16 @@ async function writeUserDocViaRest(
   uid: string,
   payload: Record<string, any>,
   serverTimestampFields: string[],
-  updateKeys?: string[]
+  updateKeys?: string[],
+  forceTokenRefresh: boolean = false
 ): Promise<{ commitTime: string; timestamps: Record<string, string> }> {
   return commitWithServerTimestampsViaRest(
     `users/${encodeURIComponent(uid)}`,
     payload,
     serverTimestampFields,
-    updateKeys
+    updateKeys,
+    updateKeys !== undefined,
+    forceTokenRefresh
   );
 }
 
@@ -818,11 +914,16 @@ export async function syncUserProfileToFirestore(
       ['linkedinUrl', 300],
       ['portfolioUrl', 300],
       ['resumeFileName', 200],
-      ['photoUrl', 1000],
+      ['photoUrl', 4000],
     ];
     for (const [key, maxLen] of stringFields) {
       if (source[key] !== undefined && source[key] !== null) {
-        const strVal = String(source[key]).slice(0, maxLen);
+        const rawStr = String(source[key]);
+        // Never persist inline base64 data URIs into Firestore user documents
+        if (key === 'photoUrl' && rawStr.trim().toLowerCase().startsWith('data:')) {
+          continue;
+        }
+        const strVal = rawStr.slice(0, maxLen);
         if (strVal || key in target === false) target[key] = strVal;
       }
     }
@@ -857,10 +958,10 @@ export async function syncUserProfileToFirestore(
       }
     }
     if (Array.isArray(source.enrolledCourses)) {
-      target.enrolledCourses = source.enrolledCourses.slice(0, 100);
+      target.enrolledCourses = stripUndefinedDeep(source.enrolledCourses.slice(0, 100));
     }
     if (Array.isArray(source.projects)) {
-      target.projects = source.projects.slice(0, 50);
+      target.projects = stripUndefinedDeep(source.projects.slice(0, 50));
     }
   };
 
@@ -995,11 +1096,39 @@ export async function syncUserProfileToFirestore(
 
     if (docExists) {
       const updatePayload: Record<string, any> = {};
-      if (profile.name) updatePayload.name = String(profile.name).slice(0, 100);
-      if (profile.email) updatePayload.email = String(profile.email).slice(0, 160).toLowerCase();
+      const cleanName = typeof profile.name === 'string' ? profile.name.trim().slice(0, 100) : '';
+      const cleanEmail = typeof profile.email === 'string' ? profile.email.trim().toLowerCase().slice(0, 160) : '';
+      if (cleanName) updatePayload.name = cleanName;
+      if (cleanEmail) updatePayload.email = cleanEmail;
       appendExtendedFields(updatePayload, profile);
       if (options?.clearResumeUpdated) {
         updatePayload.resumeUpdatedAt = '';
+      }
+
+      // Backfill any missing required identity fields on legacy documents without mutating existing ones
+      if (existingData && !existingData.uid) updatePayload.uid = uid;
+      if (existingData && !existingData.email && auth.currentUser?.email) {
+        updatePayload.email = auth.currentUser.email.toLowerCase().slice(0, 160);
+      }
+      if (existingData && !existingData.createdAt) {
+        updatePayload.createdAt = profile.createdAt || fallbackNow;
+      }
+      if (existingData && !existingData.role) {
+        const requestedRole = profile.role;
+        updatePayload.role =
+          requestedRole === 'recruiter' || requestedRole === 'experienced' || requestedRole === 'student'
+            ? requestedRole
+            : 'student';
+      }
+
+      // Skip redundant no-op writes when no persisted fields or explicit timestamp markers changed
+      if (
+        Object.keys(updatePayload).length === 0 &&
+        !options?.markProfileUpdated &&
+        !options?.markResumeUpdated &&
+        !options?.clearResumeUpdated
+      ) {
+        return existingData ? normalizeUserDocumentTimestamps(existingData) : null;
       }
 
       if (preferRestFirestore) {
@@ -1033,9 +1162,20 @@ export async function syncUserProfileToFirestore(
             const merged = normalizeUserDocumentTimestamps({ ...(existingData || {}), ...updatePayload, ...timestamps });
             setCachedRead(`profile:${uid}`, merged);
             return merged;
-          } else {
-            throw sdkUpdateErr;
           }
+          if (isPermissionDeniedError(sdkUpdateErr) && auth.currentUser?.uid === uid) {
+            const { timestamps } = await writeUserDocViaRest(
+              uid,
+              updatePayload,
+              serverTimestampFields,
+              Object.keys(updatePayload),
+              true
+            );
+            const merged = normalizeUserDocumentTimestamps({ ...(existingData || {}), ...updatePayload, ...timestamps });
+            setCachedRead(`profile:${uid}`, merged);
+            return merged;
+          }
+          throw sdkUpdateErr;
         }
       }
     } else {
@@ -1061,9 +1201,14 @@ export async function syncUserProfileToFirestore(
             const created = normalizeUserDocumentTimestamps({ ...createPayload, ...timestamps });
             setCachedRead(`profile:${uid}`, created);
             return created;
-          } else {
-            throw sdkWriteErr;
           }
+          if (isPermissionDeniedError(sdkWriteErr) && auth.currentUser?.uid === uid) {
+            const { timestamps } = await writeUserDocViaRest(uid, createPayload, serverTimestampFields, undefined, true);
+            const created = normalizeUserDocumentTimestamps({ ...createPayload, ...timestamps });
+            setCachedRead(`profile:${uid}`, created);
+            return created;
+          }
+          throw sdkWriteErr;
         }
       }
     }
@@ -1461,19 +1606,27 @@ export async function saveStudentRecommendationsToFirestore(
   const recRef = doc(db, 'users', uid, 'recommendations', 'current');
   const path = `users/${uid}/recommendations/current`;
 
-  const writeViaRest = async () => {
-    const idToken = await auth.currentUser!.getIdToken();
-    const res = await fetchWithTimeout(recommendationsRestUrl(uid), {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ fields: toFirestoreFields(payload) }),
-    });
+  const writeViaRest = async (forceTokenRefresh: boolean = false) => {
+    const execute = async (refresh: boolean) => {
+      const idToken = await auth.currentUser!.getIdToken(refresh);
+      return fetchWithTimeout(recommendationsRestUrl(uid), {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fields: toFirestoreFields(payload) }),
+      });
+    };
+    let res = await execute(forceTokenRefresh);
+    if ((res.status === 401 || res.status === 403) && !forceTokenRefresh) {
+      res = await execute(true);
+    }
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
-      throw new Error(errBody?.error?.message || `Firestore REST PATCH recommendations failed (${res.status})`);
+      const err: any = new Error(errBody?.error?.message || `Firestore REST PATCH recommendations failed (${res.status})`);
+      if (res.status === 403) err.code = 'permission-denied';
+      throw err;
     }
   };
 
@@ -1491,6 +1644,11 @@ export async function saveStudentRecommendationsToFirestore(
       if (isOfflineOrUnavailableError(sdkErr)) {
         preferRestFirestore = true;
         await writeViaRest();
+        setCachedRead(`recs:${uid}`, payload, USER_DOC_CACHE_TTL_MS);
+        return payload;
+      }
+      if (isPermissionDeniedError(sdkErr) && auth.currentUser?.uid === uid) {
+        await writeViaRest(true);
         setCachedRead(`recs:${uid}`, payload, USER_DOC_CACHE_TTL_MS);
         return payload;
       }
@@ -1630,23 +1788,18 @@ export async function getVerifiedInternshipsFromFirestore(
     async () => {
       const path = 'internships';
 
-      const readViaRest = async (): Promise<InternshipListing[]> => {
-        const idToken = await auth.currentUser!.getIdToken();
-        const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/internships?pageSize=100`;
-        const res = await fetchWithTimeout(url, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${idToken}` },
-        });
-        if (res.status === 404) return [];
-        if (!res.ok) {
-          const errBody = await res.json().catch(() => ({}));
-          throw new Error(errBody?.error?.message || `Firestore REST GET internships failed (${res.status})`);
-        }
-        const json = await res.json();
-        const docs = Array.isArray(json.documents) ? json.documents : [];
-        return docs
-          .map((d: any) => fromFirestoreFields(d.fields) as InternshipListing)
-          .filter((item: InternshipListing) => item && item.verifiedStatus === 'Verified');
+      const readViaRest = async (forceTokenRefresh: boolean = false): Promise<InternshipListing[]> => {
+        const docs = await runFirestoreQueryViaRest(
+          '',
+          'internships',
+          'verifiedStatus',
+          'Verified',
+          100,
+          forceTokenRefresh
+        );
+        return (docs as InternshipListing[]).filter(
+          (item: InternshipListing) => item && item.verifiedStatus === 'Verified'
+        );
       };
 
       try {
@@ -1661,6 +1814,9 @@ export async function getVerifiedInternshipsFromFirestore(
           if (isOfflineOrUnavailableError(sdkErr)) {
             preferRestFirestore = true;
             return await readViaRest();
+          }
+          if (isPermissionDeniedError(sdkErr) && auth.currentUser) {
+            return await readViaRest(true);
           }
           throw sdkErr;
         }
@@ -1835,23 +1991,16 @@ export async function getUserCertificatesFromFirestore(
     async () => {
       const path = `users/${uid}/certificates`;
 
-      const readViaRest = async (): Promise<Certificate[]> => {
-        const idToken = await auth.currentUser!.getIdToken();
-        const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/users/${encodeURIComponent(uid)}/certificates?pageSize=100`;
-        const res = await fetchWithTimeout(url, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${idToken}` },
-        });
-        if (res.status === 404) return [];
-        if (!res.ok) {
-          const errBody = await res.json().catch(() => ({}));
-          throw new Error(errBody?.error?.message || `Firestore REST GET certificates failed (${res.status})`);
-        }
-        const json = await res.json();
-        const docs = Array.isArray(json.documents) ? json.documents : [];
-        return docs
-          .map((d: any) => fromFirestoreFields(d.fields) as Certificate)
-          .filter((c: Certificate) => c && c.id && c.userId === uid);
+      const readViaRest = async (forceTokenRefresh: boolean = false): Promise<Certificate[]> => {
+        const docs = await runFirestoreQueryViaRest(
+          `users/${encodeURIComponent(uid)}`,
+          'certificates',
+          'userId',
+          uid,
+          100,
+          forceTokenRefresh
+        );
+        return (docs as Certificate[]).filter((c: Certificate) => c && c.id && c.userId === uid);
       };
 
       try {
@@ -1868,6 +2017,9 @@ export async function getUserCertificatesFromFirestore(
           if (isOfflineOrUnavailableError(sdkErr)) {
             preferRestFirestore = true;
             return await readViaRest();
+          }
+          if (isPermissionDeniedError(sdkErr) && auth.currentUser?.uid === uid) {
+            return await readViaRest(true);
           }
           throw sdkErr;
         }
@@ -1898,20 +2050,28 @@ export async function saveUserCertificateToFirestore(
   const path = `users/${uid}/certificates/${payload.id}`;
   const ref = doc(db, 'users', uid, 'certificates', payload.id);
 
-  const writeViaRest = async (): Promise<void> => {
-    const idToken = await auth.currentUser!.getIdToken();
+  const writeViaRest = async (forceTokenRefresh: boolean = false): Promise<void> => {
     const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/users/${encodeURIComponent(uid)}/certificates/${encodeURIComponent(payload.id)}`;
-    const res = await fetchWithTimeout(url, {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ fields: toFirestoreFields(payload) }),
-    });
+    const execute = async (refresh: boolean) => {
+      const idToken = await auth.currentUser!.getIdToken(refresh);
+      return fetchWithTimeout(url, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fields: toFirestoreFields(payload) }),
+      });
+    };
+    let res = await execute(forceTokenRefresh);
+    if ((res.status === 401 || res.status === 403) && !forceTokenRefresh) {
+      res = await execute(true);
+    }
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
-      throw new Error(errBody?.error?.message || `Firestore REST PATCH certificate failed (${res.status})`);
+      const err: any = new Error(errBody?.error?.message || `Firestore REST PATCH certificate failed (${res.status})`);
+      if (res.status === 403) err.code = 'permission-denied';
+      throw err;
     }
   };
 
@@ -1929,6 +2089,11 @@ export async function saveUserCertificateToFirestore(
       if (isOfflineOrUnavailableError(sdkErr)) {
         preferRestFirestore = true;
         await writeViaRest();
+        invalidateCacheKey(`certs:${uid}`);
+        return payload as Certificate;
+      }
+      if (isPermissionDeniedError(sdkErr) && auth.currentUser?.uid === uid) {
+        await writeViaRest(true);
         invalidateCacheKey(`certs:${uid}`);
         return payload as Certificate;
       }
@@ -2013,41 +2178,20 @@ export async function getUserApplicationsFromFirestore(
     async () => {
       const path = 'applications';
 
-      const readViaRest = async (): Promise<Application[]> => {
-        const idToken = await auth.currentUser!.getIdToken();
-        const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents:runQuery`;
-        const res = await fetchWithTimeout(url, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${idToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            structuredQuery: {
-              from: [{ collectionId: 'applications' }],
-              where: {
-                fieldFilter: {
-                  field: { fieldPath: 'userId' },
-                  op: 'EQUAL',
-                  value: { stringValue: uid },
-                },
-              },
-              limit: 100,
-            },
-          }),
-        });
-        if (!res.ok) return [];
-        const rows = await res.json();
-        if (!Array.isArray(rows)) return [];
-        return rows
-          .filter((row: any) => row?.document?.fields)
-          .map((row: any) => {
-            const d = fromFirestoreFields(row.document.fields);
-            return {
-              ...d,
-              candidateId: d.userId || d.candidateId,
-            } as Application;
-          })
+      const readViaRest = async (forceTokenRefresh: boolean = false): Promise<Application[]> => {
+        const docs = await runFirestoreQueryViaRest(
+          '',
+          'applications',
+          'userId',
+          uid,
+          100,
+          forceTokenRefresh
+        );
+        return docs
+          .map((d: any) => ({
+            ...d,
+            candidateId: d.userId || d.candidateId,
+          }) as Application)
           .filter((a: Application) => a && a.id && (a.candidateId === uid || (a as any).userId === uid));
       };
 
@@ -2069,6 +2213,9 @@ export async function getUserApplicationsFromFirestore(
           if (isOfflineOrUnavailableError(sdkErr)) {
             preferRestFirestore = true;
             return await readViaRest();
+          }
+          if (isPermissionDeniedError(sdkErr) && auth.currentUser?.uid === uid) {
+            return await readViaRest(true);
           }
           throw sdkErr;
         }
@@ -2151,6 +2298,782 @@ export async function saveUserApplicationToFirestore(uid: string, app: Applicati
         preferRestFirestore = true;
         await writeViaRest();
         invalidateCacheKey(`apps:${uid}`);
+        return true;
+      }
+      throw sdkErr;
+    }
+  } catch (err: any) {
+    if (isOfflineOrUnavailableError(err) || isFirestoreServiceDisabledError(err)) {
+      return false;
+    }
+    handleFirestoreError(err, OperationType.WRITE, path);
+    return false;
+  }
+}
+
+export interface MentorChatMessageRecord {
+  id: string;
+  sender: 'user' | 'assistant';
+  text: string;
+  time: string;
+  language?: string;
+  suggestedQuestions?: string[];
+  opportunities?: Array<{
+    id: string;
+    title: string;
+    company: string;
+    location: string;
+    stipend?: string;
+    eligibility?: string;
+    applyUrl?: string;
+    source?: string;
+    type?: string;
+  }>;
+  recommendedCourses?: Array<{
+    id: string;
+    title: string;
+    category?: string;
+    level?: string;
+    durationHours?: number;
+  }>;
+  relatedOpportunities?: string[];
+  attachmentName?: string;
+  isError?: boolean;
+}
+
+export interface MentorChatSessionRecord {
+  id: string;
+  userId?: string;
+  title: string;
+  language: 'English' | 'Kannada' | 'Hindi' | 'Tamil' | 'Telugu' | 'Marathi';
+  focusMode?: 'guidance' | 'resume' | 'interview' | 'communication' | 'career-path';
+  messages: MentorChatMessageRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+const ALLOWED_MENTOR_LANGUAGES = new Set(['English', 'Kannada', 'Hindi', 'Tamil', 'Telugu', 'Marathi']);
+const ALLOWED_MENTOR_FOCUS_MODES = new Set(['guidance', 'resume', 'interview', 'communication', 'career-path']);
+
+function sanitizeMentorMessagesForFirestore(messages: MentorChatMessageRecord[]): MentorChatMessageRecord[] {
+  return (Array.isArray(messages) ? messages : [])
+    .filter((m) => m && (m.sender === 'user' || m.sender === 'assistant') && typeof m.text === 'string' && !m.isError)
+    .slice(-50)
+    .map((m) => {
+      const clean: MentorChatMessageRecord = {
+        id: String(m.id || `msg-${Date.now()}`).slice(0, 80),
+        sender: m.sender,
+        text: String(m.text || '').slice(0, 6000),
+        time: String(m.time || '').slice(0, 32),
+      };
+      if (m.language && ALLOWED_MENTOR_LANGUAGES.has(m.language)) clean.language = m.language;
+      if (m.attachmentName) clean.attachmentName = String(m.attachmentName).slice(0, 160);
+      if (Array.isArray(m.suggestedQuestions) && m.suggestedQuestions.length > 0) {
+        clean.suggestedQuestions = m.suggestedQuestions.slice(0, 4).map((q) => String(q).slice(0, 200));
+      }
+      if (Array.isArray(m.opportunities) && m.opportunities.length > 0) {
+        clean.opportunities = m.opportunities.slice(0, 5).map((o) => ({
+          id: String(o.id || '').slice(0, 100),
+          title: String(o.title || '').slice(0, 160),
+          company: String(o.company || '').slice(0, 140),
+          location: String(o.location || '').slice(0, 120),
+          ...(o.stipend ? { stipend: String(o.stipend).slice(0, 80) } : {}),
+          ...(o.eligibility ? { eligibility: String(o.eligibility).slice(0, 160) } : {}),
+          ...(o.applyUrl ? { applyUrl: String(o.applyUrl).slice(0, 400) } : {}),
+          ...(o.source ? { source: String(o.source).slice(0, 80) } : {}),
+          ...(o.type ? { type: String(o.type).slice(0, 40) } : {}),
+        }));
+      }
+      if (Array.isArray(m.recommendedCourses) && m.recommendedCourses.length > 0) {
+        clean.recommendedCourses = m.recommendedCourses.slice(0, 5).map((c) => ({
+          id: String(c.id || '').slice(0, 100),
+          title: String(c.title || '').slice(0, 160),
+          ...(c.category ? { category: String(c.category).slice(0, 80) } : {}),
+          ...(c.level ? { level: String(c.level).slice(0, 40) } : {}),
+          ...(typeof c.durationHours === 'number' ? { durationHours: c.durationHours } : {}),
+        }));
+      }
+      return clean;
+    });
+}
+
+/**
+ * Fetch strictly the currently authenticated user's AI Career Mentor chat sessions
+ * from users/{uid}/mentorChats, sorted newest first.
+ */
+export async function getUserMentorChatsFromFirestore(
+  uid: string,
+  forceRefresh: boolean = false
+): Promise<MentorChatSessionRecord[]> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    return [];
+  }
+
+  return cachedFirestoreRead<MentorChatSessionRecord[]>(
+    `mentorChats:${uid}`,
+    USER_DOC_CACHE_TTL_MS,
+    async () => {
+      const path = `users/${uid}/mentorChats`;
+
+      const normalizeSession = (raw: any): MentorChatSessionRecord | null => {
+        if (!raw || !raw.id || raw.userId !== uid) return null;
+        const lang = ALLOWED_MENTOR_LANGUAGES.has(raw.language) ? raw.language : 'English';
+        const mode = ALLOWED_MENTOR_FOCUS_MODES.has(raw.focusMode) ? raw.focusMode : 'guidance';
+        return {
+          id: String(raw.id),
+          userId: uid,
+          title: String(raw.title || 'Career Chat').slice(0, 140),
+          language: lang,
+          focusMode: mode,
+          messages: Array.isArray(raw.messages) ? raw.messages : [],
+          createdAt: normalizeTimestampToIso(raw.createdAt) || new Date().toISOString(),
+          updatedAt: normalizeTimestampToIso(raw.updatedAt) || normalizeTimestampToIso(raw.createdAt) || new Date().toISOString(),
+        };
+      };
+
+      const readViaRest = async (forceTokenRefresh: boolean = false): Promise<MentorChatSessionRecord[]> => {
+        const docs = await runFirestoreQueryViaRest(
+          `users/${encodeURIComponent(uid)}`,
+          'mentorChats',
+          'userId',
+          uid,
+          25,
+          forceTokenRefresh
+        );
+        return docs
+          .map((d: any) => normalizeSession(d))
+          .filter((s: MentorChatSessionRecord | null): s is MentorChatSessionRecord => Boolean(s))
+          .sort((a: MentorChatSessionRecord, b: MentorChatSessionRecord) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+          .slice(0, 15);
+      };
+
+      try {
+        if (preferRestFirestore) {
+          return await readViaRest();
+        }
+        try {
+          const q = query(collection(db, 'users', uid, 'mentorChats'), where('userId', '==', uid));
+          const snap = await withSdkTimeout(getDocs(q), 'Firestore getDocs user mentorChats');
+          return snap.docs
+            .map((d) => normalizeSession(d.data()))
+            .filter((s): s is MentorChatSessionRecord => Boolean(s))
+            .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+            .slice(0, 15);
+        } catch (sdkErr: any) {
+          if (isOfflineOrUnavailableError(sdkErr)) {
+            preferRestFirestore = true;
+            return await readViaRest();
+          }
+          if (isPermissionDeniedError(sdkErr) && auth.currentUser?.uid === uid) {
+            return await readViaRest(true);
+          }
+          throw sdkErr;
+        }
+      } catch (err: any) {
+        if (isOfflineOrUnavailableError(err) || isFirestoreServiceDisabledError(err)) {
+          return [];
+        }
+        handleFirestoreError(err, OperationType.LIST, path);
+        return [];
+      }
+    },
+    forceRefresh
+  );
+}
+
+/**
+ * Persist an authenticated user's AI Career Mentor chat session to users/{uid}/mentorChats/{sessionId}
+ * using Firestore serverTimestamp() for updatedAt.
+ */
+export async function saveUserMentorChatToFirestore(
+  uid: string,
+  session: MentorChatSessionRecord
+): Promise<boolean> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid || !session?.id) {
+    return false;
+  }
+
+  const cleanId = sanitizeFirestoreDocId(session.id, 'session');
+  const lang = ALLOWED_MENTOR_LANGUAGES.has(session.language) ? session.language : 'English';
+  const focusMode = session.focusMode && ALLOWED_MENTOR_FOCUS_MODES.has(session.focusMode) ? session.focusMode : 'guidance';
+  const cleanMessages = sanitizeMentorMessagesForFirestore(session.messages);
+  if (cleanMessages.length === 0) return false;
+
+  const baseFields: Record<string, any> = {
+    id: cleanId,
+    userId: uid,
+    title: String(session.title || 'Career Chat').trim().slice(0, 140) || 'Career Chat',
+    language: lang,
+    focusMode,
+    messages: cleanMessages,
+    createdAt: String(session.createdAt || new Date().toISOString()).slice(0, 64),
+  };
+
+  const path = `users/${uid}/mentorChats/${cleanId}`;
+  const ref = doc(db, 'users', uid, 'mentorChats', cleanId);
+
+  const writeViaRest = async (forceTokenRefresh: boolean = false): Promise<void> => {
+    await commitWithServerTimestampsViaRest(
+      `users/${encodeURIComponent(uid)}/mentorChats/${encodeURIComponent(cleanId)}`,
+      baseFields,
+      ['updatedAt'],
+      undefined,
+      false,
+      forceTokenRefresh
+    );
+  };
+
+  try {
+    if (preferRestFirestore) {
+      await writeViaRest();
+      invalidateCacheKey(`mentorChats:${uid}`);
+      return true;
+    }
+    try {
+      await withSdkTimeout(
+        setDoc(ref, {
+          ...baseFields,
+          updatedAt: serverTimestamp(),
+        }),
+        'Firestore setDoc user mentorChat'
+      );
+      invalidateCacheKey(`mentorChats:${uid}`);
+      return true;
+    } catch (sdkErr: any) {
+      if (isOfflineOrUnavailableError(sdkErr)) {
+        preferRestFirestore = true;
+        await writeViaRest();
+        invalidateCacheKey(`mentorChats:${uid}`);
+        return true;
+      }
+      if (isPermissionDeniedError(sdkErr) && auth.currentUser?.uid === uid) {
+        await writeViaRest(true);
+        invalidateCacheKey(`mentorChats:${uid}`);
+        return true;
+      }
+      throw sdkErr;
+    }
+  } catch (err: any) {
+    if (isOfflineOrUnavailableError(err) || isFirestoreServiceDisabledError(err)) {
+      return false;
+    }
+    handleFirestoreError(err, OperationType.WRITE, path);
+    return false;
+  }
+}
+
+/**
+ * Delete a single AI Career Mentor chat session for the currently authenticated user.
+ */
+export async function deleteUserMentorChatFromFirestore(uid: string, sessionId: string): Promise<boolean> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid || !sessionId) {
+    return false;
+  }
+  const cleanId = sanitizeFirestoreDocId(sessionId, 'session');
+  const path = `users/${uid}/mentorChats/${cleanId}`;
+  const ref = doc(db, 'users', uid, 'mentorChats', cleanId);
+
+  const deleteViaRest = async (): Promise<void> => {
+    const idToken = await auth.currentUser!.getIdToken();
+    const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/users/${encodeURIComponent(uid)}/mentorChats/${encodeURIComponent(cleanId)}`;
+    const res = await fetchWithTimeout(url, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (res.status === 404) return;
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody?.error?.message || `Firestore REST DELETE mentorChat failed (${res.status})`);
+    }
+  };
+
+  try {
+    if (preferRestFirestore) {
+      await deleteViaRest();
+      invalidateCacheKey(`mentorChats:${uid}`);
+      return true;
+    }
+    try {
+      await withSdkTimeout(deleteDoc(ref), 'Firestore deleteDoc user mentorChat');
+      invalidateCacheKey(`mentorChats:${uid}`);
+      return true;
+    } catch (sdkErr: any) {
+      if (isOfflineOrUnavailableError(sdkErr)) {
+        preferRestFirestore = true;
+        await deleteViaRest();
+        invalidateCacheKey(`mentorChats:${uid}`);
+        return true;
+      }
+      throw sdkErr;
+    }
+  } catch (err: any) {
+    if (isOfflineOrUnavailableError(err) || isFirestoreServiceDisabledError(err)) {
+      return false;
+    }
+    handleFirestoreError(err, OperationType.DELETE, path);
+    return false;
+  }
+}
+
+/**
+ * Delete all saved AI Career Mentor chat sessions for the currently authenticated user.
+ */
+export async function deleteAllUserMentorChatsFromFirestore(uid: string, sessionIds: string[]): Promise<void> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid || !Array.isArray(sessionIds)) {
+    return;
+  }
+  await Promise.allSettled(sessionIds.map((id) => deleteUserMentorChatFromFirestore(uid, id)));
+  invalidateCacheKey(`mentorChats:${uid}`);
+}
+
+export interface StudentModeWorkspaceDoc {
+  savedProjects: any[];
+  savedHackathons: any[];
+  updatedAt?: string;
+}
+
+export interface StudentModeHistoryDoc {
+  recommendationHistory: any[];
+  updatedAt?: string;
+}
+
+function stripUndefinedDeep(val: any): any {
+  if (val === undefined) return null;
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.filter((item) => item !== undefined).map((item) => stripUndefinedDeep(item));
+  }
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (v !== undefined) {
+      out[k] = stripUndefinedDeep(v);
+    }
+  }
+  return out;
+}
+
+/**
+ * Load authenticated user's Student Mode saved projects & hackathons from users/{uid}/studentMode/workspace.
+ */
+export async function getStudentModeWorkspaceFromFirestore(
+  uid: string
+): Promise<StudentModeWorkspaceDoc | null> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    return null;
+  }
+
+  return cachedFirestoreRead<StudentModeWorkspaceDoc | null>(
+    `studentModeWorkspace:${uid}`,
+    USER_DOC_CACHE_TTL_MS,
+    async () => {
+      const path = `users/${uid}/studentMode/workspace`;
+      const ref = doc(db, 'users', uid, 'studentMode', 'workspace');
+
+      const readViaRest = async (): Promise<StudentModeWorkspaceDoc | null> => {
+        const idToken = await auth.currentUser!.getIdToken();
+        const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/users/${encodeURIComponent(uid)}/studentMode/workspace`;
+        const res = await fetchWithTimeout(url, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (res.status === 404) return null;
+        if (!res.ok) return null;
+        const json = await res.json();
+        const raw = fromFirestoreFields(json?.fields);
+        if (!raw) return null;
+        return {
+          savedProjects: Array.isArray(raw.savedProjects) ? raw.savedProjects : [],
+          savedHackathons: Array.isArray(raw.savedHackathons) ? raw.savedHackathons : [],
+          updatedAt: normalizeTimestampToIso(raw.updatedAt),
+        };
+      };
+
+      try {
+        if (preferRestFirestore) return await readViaRest();
+        try {
+          const snap = await withSdkTimeout(getDoc(ref), 'Firestore getDoc studentMode workspace');
+          if (!snap.exists()) return null;
+          const raw = snap.data() as any;
+          return {
+            savedProjects: Array.isArray(raw.savedProjects) ? raw.savedProjects : [],
+            savedHackathons: Array.isArray(raw.savedHackathons) ? raw.savedHackathons : [],
+            updatedAt: normalizeTimestampToIso(raw.updatedAt),
+          };
+        } catch (sdkErr: any) {
+          if (isOfflineOrUnavailableError(sdkErr)) {
+            preferRestFirestore = true;
+            return await readViaRest();
+          }
+          throw sdkErr;
+        }
+      } catch (err: any) {
+        if (isOfflineOrUnavailableError(err) || isFirestoreServiceDisabledError(err)) {
+          return null;
+        }
+        handleFirestoreError(err, OperationType.GET, path);
+        return null;
+      }
+    }
+  );
+}
+
+/**
+ * Save authenticated user's Student Mode saved projects & hackathons to users/{uid}/studentMode/workspace
+ * using serverTimestamp() and strict volumetric caps matching firestore.rules.
+ */
+export async function saveStudentModeWorkspaceToFirestore(
+  uid: string,
+  workspace: StudentModeWorkspaceDoc
+): Promise<boolean> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    return false;
+  }
+
+  const baseFields: Record<string, any> = {
+    userId: uid,
+    savedProjects: stripUndefinedDeep(
+      Array.isArray(workspace.savedProjects) ? workspace.savedProjects.slice(0, 30) : []
+    ),
+    savedHackathons: stripUndefinedDeep(
+      Array.isArray(workspace.savedHackathons) ? workspace.savedHackathons.slice(0, 40) : []
+    ),
+  };
+
+  const path = `users/${uid}/studentMode/workspace`;
+  const ref = doc(db, 'users', uid, 'studentMode', 'workspace');
+
+  const writeViaRest = async (forceTokenRefresh: boolean = false): Promise<void> => {
+    await commitWithServerTimestampsViaRest(
+      `users/${encodeURIComponent(uid)}/studentMode/workspace`,
+      baseFields,
+      ['updatedAt'],
+      undefined,
+      false,
+      forceTokenRefresh
+    );
+  };
+
+  try {
+    if (preferRestFirestore) {
+      await writeViaRest();
+      invalidateCacheKey(`studentModeWorkspace:${uid}`);
+      return true;
+    }
+    try {
+      await withSdkTimeout(
+        setDoc(ref, { ...baseFields, updatedAt: serverTimestamp() }),
+        'Firestore setDoc studentMode workspace'
+      );
+      invalidateCacheKey(`studentModeWorkspace:${uid}`);
+      return true;
+    } catch (sdkErr: any) {
+      if (isOfflineOrUnavailableError(sdkErr)) {
+        preferRestFirestore = true;
+        await writeViaRest();
+        invalidateCacheKey(`studentModeWorkspace:${uid}`);
+        return true;
+      }
+      if (isPermissionDeniedError(sdkErr) && auth.currentUser?.uid === uid) {
+        await writeViaRest(true);
+        invalidateCacheKey(`studentModeWorkspace:${uid}`);
+        return true;
+      }
+      throw sdkErr;
+    }
+  } catch (err: any) {
+    if (isOfflineOrUnavailableError(err) || isFirestoreServiceDisabledError(err)) {
+      return false;
+    }
+    handleFirestoreError(err, OperationType.WRITE, path);
+    return false;
+  }
+}
+
+/**
+ * Load authenticated user's Student Mode previous recommendation history from users/{uid}/studentMode/history.
+ */
+export async function getStudentModeHistoryFromFirestore(
+  uid: string
+): Promise<StudentModeHistoryDoc | null> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    return null;
+  }
+
+  return cachedFirestoreRead<StudentModeHistoryDoc | null>(
+    `studentModeHistory:${uid}`,
+    USER_DOC_CACHE_TTL_MS,
+    async () => {
+      const path = `users/${uid}/studentMode/history`;
+      const ref = doc(db, 'users', uid, 'studentMode', 'history');
+
+      const readViaRest = async (): Promise<StudentModeHistoryDoc | null> => {
+        const idToken = await auth.currentUser!.getIdToken();
+        const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/users/${encodeURIComponent(uid)}/studentMode/history`;
+        const res = await fetchWithTimeout(url, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (res.status === 404) return null;
+        if (!res.ok) return null;
+        const json = await res.json();
+        const raw = fromFirestoreFields(json?.fields);
+        if (!raw) return null;
+        return {
+          recommendationHistory: Array.isArray(raw.recommendationHistory) ? raw.recommendationHistory : [],
+          updatedAt: normalizeTimestampToIso(raw.updatedAt),
+        };
+      };
+
+      try {
+        if (preferRestFirestore) return await readViaRest();
+        try {
+          const snap = await withSdkTimeout(getDoc(ref), 'Firestore getDoc studentMode history');
+          if (!snap.exists()) return null;
+          const raw = snap.data() as any;
+          return {
+            recommendationHistory: Array.isArray(raw.recommendationHistory) ? raw.recommendationHistory : [],
+            updatedAt: normalizeTimestampToIso(raw.updatedAt),
+          };
+        } catch (sdkErr: any) {
+          if (isOfflineOrUnavailableError(sdkErr)) {
+            preferRestFirestore = true;
+            return await readViaRest();
+          }
+          throw sdkErr;
+        }
+      } catch (err: any) {
+        if (isOfflineOrUnavailableError(err) || isFirestoreServiceDisabledError(err)) {
+          return null;
+        }
+        handleFirestoreError(err, OperationType.GET, path);
+        return null;
+      }
+    }
+  );
+}
+
+/**
+ * Save authenticated user's Student Mode recommendation history to users/{uid}/studentMode/history.
+ */
+export async function saveStudentModeHistoryToFirestore(
+  uid: string,
+  history: StudentModeHistoryDoc
+): Promise<boolean> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    return false;
+  }
+
+  const baseFields: Record<string, any> = {
+    userId: uid,
+    recommendationHistory: stripUndefinedDeep(
+      Array.isArray(history.recommendationHistory) ? history.recommendationHistory.slice(0, 10) : []
+    ),
+  };
+
+  const path = `users/${uid}/studentMode/history`;
+  const ref = doc(db, 'users', uid, 'studentMode', 'history');
+
+  const writeViaRest = async (forceTokenRefresh: boolean = false): Promise<void> => {
+    await commitWithServerTimestampsViaRest(
+      `users/${encodeURIComponent(uid)}/studentMode/history`,
+      baseFields,
+      ['updatedAt'],
+      undefined,
+      false,
+      forceTokenRefresh
+    );
+  };
+
+  try {
+    if (preferRestFirestore) {
+      await writeViaRest();
+      invalidateCacheKey(`studentModeHistory:${uid}`);
+      return true;
+    }
+    try {
+      await withSdkTimeout(
+        setDoc(ref, { ...baseFields, updatedAt: serverTimestamp() }),
+        'Firestore setDoc studentMode history'
+      );
+      invalidateCacheKey(`studentModeHistory:${uid}`);
+      return true;
+    } catch (sdkErr: any) {
+      if (isOfflineOrUnavailableError(sdkErr)) {
+        preferRestFirestore = true;
+        await writeViaRest();
+        invalidateCacheKey(`studentModeHistory:${uid}`);
+        return true;
+      }
+      if (isPermissionDeniedError(sdkErr) && auth.currentUser?.uid === uid) {
+        await writeViaRest(true);
+        invalidateCacheKey(`studentModeHistory:${uid}`);
+        return true;
+      }
+      throw sdkErr;
+    }
+  } catch (err: any) {
+    if (isOfflineOrUnavailableError(err) || isFirestoreServiceDisabledError(err)) {
+      return false;
+    }
+    handleFirestoreError(err, OperationType.WRITE, path);
+    return false;
+  }
+}
+
+export interface CareerGuidanceFirestoreDoc {
+  profileSignature: string;
+  selectedCareerId: string;
+  selectedCareerTitle: string;
+  completedTaskIds: string[];
+  learnedSkills: string[];
+  practicedQuestionIds: string[];
+  analysis: any | null;
+  careerPlansById: Record<string, any>;
+  updatedAt?: string;
+}
+
+/**
+ * Load authenticated user's private Career Guidance state from users/{uid}/careerGuidance/profile.
+ */
+export async function getCareerGuidanceStateFromFirestore(
+  uid: string
+): Promise<CareerGuidanceFirestoreDoc | null> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    return null;
+  }
+
+  return cachedFirestoreRead<CareerGuidanceFirestoreDoc | null>(
+    `careerGuidance:${uid}`,
+    USER_DOC_CACHE_TTL_MS,
+    async () => {
+      const path = `users/${uid}/careerGuidance/profile`;
+      const ref = doc(db, 'users', uid, 'careerGuidance', 'profile');
+
+      const parseRaw = (raw: any): CareerGuidanceFirestoreDoc | null => {
+        if (!raw || typeof raw !== 'object') return null;
+        return {
+          profileSignature: String(raw.profileSignature || ''),
+          selectedCareerId: String(raw.selectedCareerId || ''),
+          selectedCareerTitle: String(raw.selectedCareerTitle || ''),
+          completedTaskIds: Array.isArray(raw.completedTaskIds) ? raw.completedTaskIds.map(String) : [],
+          learnedSkills: Array.isArray(raw.learnedSkills) ? raw.learnedSkills.map(String) : [],
+          practicedQuestionIds: Array.isArray(raw.practicedQuestionIds) ? raw.practicedQuestionIds.map(String) : [],
+          analysis: raw.analysis && typeof raw.analysis === 'object' ? raw.analysis : null,
+          careerPlansById:
+            raw.careerPlansById && typeof raw.careerPlansById === 'object' ? raw.careerPlansById : {},
+          updatedAt: normalizeTimestampToIso(raw.updatedAt),
+        };
+      };
+
+      const readViaRest = async (): Promise<CareerGuidanceFirestoreDoc | null> => {
+        const idToken = await auth.currentUser!.getIdToken();
+        const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/users/${encodeURIComponent(uid)}/careerGuidance/profile`;
+        const res = await fetchWithTimeout(url, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (res.status === 404) return null;
+        if (!res.ok) return null;
+        const json = await res.json();
+        return parseRaw(fromFirestoreFields(json?.fields));
+      };
+
+      try {
+        if (preferRestFirestore) return await readViaRest();
+        try {
+          const snap = await withSdkTimeout(getDoc(ref), 'Firestore getDoc careerGuidance profile');
+          if (!snap.exists()) return null;
+          return parseRaw(snap.data());
+        } catch (sdkErr: any) {
+          if (isOfflineOrUnavailableError(sdkErr)) {
+            preferRestFirestore = true;
+            return await readViaRest();
+          }
+          throw sdkErr;
+        }
+      } catch (err: any) {
+        if (isOfflineOrUnavailableError(err) || isFirestoreServiceDisabledError(err)) {
+          return null;
+        }
+        handleFirestoreError(err, OperationType.GET, path);
+        return null;
+      }
+    }
+  );
+}
+
+/**
+ * Save authenticated user's private Career Guidance state to users/{uid}/careerGuidance/profile
+ * with serverTimestamp() and strict volumetric boundaries matching firestore.rules.
+ */
+export async function saveCareerGuidanceStateToFirestore(
+  uid: string,
+  state: CareerGuidanceFirestoreDoc
+): Promise<boolean> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) {
+    return false;
+  }
+
+  // Cap cached careerPlansById to the 4 most recent plans to keep document compact
+  const planEntries = Object.entries(state.careerPlansById || {}).slice(0, 4);
+  const cappedPlans: Record<string, any> = {};
+  for (const [k, v] of planEntries) {
+    if (k && v && typeof v === 'object') {
+      cappedPlans[String(k).slice(0, 128)] = stripUndefinedDeep(v);
+    }
+  }
+
+  const baseFields: Record<string, any> = {
+    userId: uid,
+    profileSignature: String(state.profileSignature || '').slice(0, 1024),
+    selectedCareerId: String(state.selectedCareerId || '').slice(0, 128),
+    selectedCareerTitle: String(state.selectedCareerTitle || '').slice(0, 200),
+    completedTaskIds: Array.from(new Set((state.completedTaskIds || []).map((s) => String(s).slice(0, 120)).filter(Boolean))).slice(0, 120),
+    learnedSkills: Array.from(new Set((state.learnedSkills || []).map((s) => String(s).slice(0, 100)).filter(Boolean))).slice(0, 80),
+    practicedQuestionIds: Array.from(new Set((state.practicedQuestionIds || []).map((s) => String(s).slice(0, 120)).filter(Boolean))).slice(0, 120),
+    careerPlansById: cappedPlans,
+  };
+  if (state.analysis && typeof state.analysis === 'object') {
+    baseFields.analysis = stripUndefinedDeep(state.analysis);
+  }
+
+  const path = `users/${uid}/careerGuidance/profile`;
+  const ref = doc(db, 'users', uid, 'careerGuidance', 'profile');
+
+  const writeViaRest = async (forceTokenRefresh: boolean = false): Promise<void> => {
+    await commitWithServerTimestampsViaRest(
+      `users/${encodeURIComponent(uid)}/careerGuidance/profile`,
+      baseFields,
+      ['updatedAt'],
+      undefined,
+      false,
+      forceTokenRefresh
+    );
+  };
+
+  try {
+    if (preferRestFirestore) {
+      await writeViaRest();
+      invalidateCacheKey(`careerGuidance:${uid}`);
+      return true;
+    }
+    try {
+      await withSdkTimeout(
+        setDoc(ref, { ...baseFields, updatedAt: serverTimestamp() }),
+        'Firestore setDoc careerGuidance profile'
+      );
+      invalidateCacheKey(`careerGuidance:${uid}`);
+      return true;
+    } catch (sdkErr: any) {
+      if (isOfflineOrUnavailableError(sdkErr)) {
+        preferRestFirestore = true;
+        await writeViaRest();
+        invalidateCacheKey(`careerGuidance:${uid}`);
+        return true;
+      }
+      if (isPermissionDeniedError(sdkErr) && auth.currentUser?.uid === uid) {
+        await writeViaRest(true);
+        invalidateCacheKey(`careerGuidance:${uid}`);
         return true;
       }
       throw sdkErr;

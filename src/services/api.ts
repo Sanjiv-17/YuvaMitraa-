@@ -1,6 +1,31 @@
 import { Job, UserProfile, EligibilityResult } from '../types';
+import { auth } from './firebase';
 
 const inflightGetRequests = new Map<string, Promise<any>>();
+
+async function getAiAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  try {
+    if (auth.currentUser) {
+      const idToken = await auth.currentUser.getIdToken();
+      if (idToken) {
+        headers['Authorization'] = `Bearer ${idToken}`;
+        return headers;
+      }
+    }
+  } catch {
+    // Fallback to stored session token
+  }
+  try {
+    const storedToken = localStorage.getItem('ym_auth_token');
+    if (storedToken) {
+      headers['Authorization'] = `Bearer ${storedToken}`;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return headers;
+}
 
 async function fetchWithTimeout(
   url: string,
@@ -40,38 +65,153 @@ function deduplicatedGet<T>(key: string, fetcher: () => Promise<T>): Promise<T> 
   return p;
 }
 
-export async function checkEligibility(job: Job, candidate: UserProfile): Promise<EligibilityResult> {
-  const res = await fetch('/api/ai/eligibility', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ job, candidate }),
-  });
+export interface EligibilityOpportunityInput {
+  id: string;
+  title: string;
+  company: string;
+  requirements: string;
+  eligibility: string;
+}
+
+export interface EligibilityCourseInput {
+  id: string;
+  title: string;
+  skillsCovered: string[];
+}
+
+export async function checkEligibility(
+  opportunity: EligibilityOpportunityInput,
+  candidate: UserProfile,
+  courses: EligibilityCourseInput[]
+): Promise<EligibilityResult> {
+  const headers = await getAiAuthHeaders();
+  const educationSummary = [candidate.education, candidate.course, candidate.branch]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean)
+    .join(' - ');
+
+  const profilePayload = {
+    skills: Array.from(
+      new Set([
+        ...(candidate.skills || []),
+        ...(candidate.nonTechnicalSkills || []),
+      ])
+    ).filter(Boolean),
+    education: educationSummary,
+    interests: (candidate.interests || []).filter(Boolean),
+  };
+
+  const res = await fetchWithTimeout(
+    '/api/ai/eligibility',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        opportunity,
+        profile: profilePayload,
+        courses,
+      }),
+    },
+    55000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Failed to evaluate eligibility with AI');
   }
-  return data;
+  return {
+    matchPercentage:
+      typeof data?.matchPercentage === 'number'
+        ? Math.max(0, Math.min(100, Math.round(data.matchPercentage)))
+        : 0,
+    matchingSkills: Array.isArray(data?.matchingSkills) ? data.matchingSkills : [],
+    skillGaps: Array.isArray(data?.skillGaps) ? data.skillGaps : [],
+    recommendedCourseIds: Array.isArray(data?.recommendedCourseIds)
+      ? data.recommendedCourseIds
+      : [],
+  };
+}
+
+export interface VerifiedOpportunityCard {
+  id: string;
+  title: string;
+  company: string;
+  location: string;
+  stipend?: string;
+  eligibility?: string;
+  applyUrl?: string;
+  source?: string;
+  type?: string;
+  skills?: string[];
+}
+
+export interface RecommendedCourseCard {
+  id: string;
+  title: string;
+  category?: string;
+  level?: string;
+  durationHours?: number;
 }
 
 export interface AIChatResponse {
   reply: string;
   suggestedQuestions?: string[];
   language?: string;
+  opportunities?: VerifiedOpportunityCard[];
+  recommendedCourses?: RecommendedCourseCard[];
   relatedOpportunities?: string[];
+  liveOpportunitiesCount?: number;
+}
+
+export type MentorFocusMode = 'guidance' | 'resume' | 'interview' | 'communication' | 'career-path';
+export type MentorDifficulty = 'Beginner' | 'Intermediate' | 'Advanced';
+export type MentorLanguage = 'English' | 'Kannada' | 'Hindi' | 'Tamil' | 'Telugu' | 'Marathi';
+
+export interface AskStudyAssistantOptions {
+  difficulty?: MentorDifficulty;
+  availableCourses?: RecommendedCourseCard[];
+  selectedOpportunity?: {
+    id?: string;
+    title: string;
+    company?: string;
+    location?: string;
+    stipend?: string;
+    eligibility?: string;
+    requiredSkills?: string[];
+    description?: string;
+  } | null;
+  attachedResumeText?: string;
+  attachedResumeFileName?: string;
 }
 
 export async function askStudyAssistantDetailed(
   message: string,
   history: { sender: string; text: string }[],
   language: string,
-  userContext: Partial<UserProfile>,
-  focusMode: 'guidance' | 'interview' | 'communication' | 'career-path' = 'guidance'
+  userContext: Partial<UserProfile> & { resumeExcerpt?: string },
+  focusMode: MentorFocusMode = 'guidance',
+  options?: AskStudyAssistantOptions
 ): Promise<AIChatResponse> {
-  const res = await fetch('/api/ai/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message, history, language, userContext, focusMode }),
-  });
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/chat',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        message,
+        history,
+        language,
+        userContext,
+        focusMode,
+        difficulty: options?.difficulty,
+        availableCourses: options?.availableCourses,
+        selectedOpportunity: options?.selectedOpportunity,
+        attachedResumeText: options?.attachedResumeText,
+        attachedResumeFileName: options?.attachedResumeFileName,
+      }),
+    },
+    55000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'AI mentor request failed. Please try again.');
@@ -91,11 +231,16 @@ export async function askStudyAssistant(
 
 export async function requestTtsAudio(text: string, language: string = 'English'): Promise<{ audioBase64?: string; useClientSynthesis?: boolean; format?: string }> {
   try {
-    const res = await fetch('/api/ai/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, language }),
-    });
+    const headers = await getAiAuthHeaders();
+    const res = await fetchWithTimeout(
+      '/api/ai/tts',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text, language }),
+      },
+      35000
+    );
     if (!res.ok) return { useClientSynthesis: true };
     return await res.json();
   } catch {
@@ -104,11 +249,16 @@ export async function requestTtsAudio(text: string, language: string = 'English'
 }
 
 export async function transcribeAudioApi(audioBase64: string, mimeType: string = 'audio/webm', language: string = 'English'): Promise<string> {
-  const res = await fetch('/api/ai/transcribe', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ audioBase64, mimeType, language }),
-  });
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/transcribe',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ audioBase64, mimeType, language }),
+    },
+    35000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Audio transcription failed');
@@ -116,12 +266,29 @@ export async function transcribeAudioApi(audioBase64: string, mimeType: string =
   return data.text || '';
 }
 
-export async function reviewResumeWithATS(resumeText: string, targetRole: string) {
-  const res = await fetch('/api/ai/resume-review', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ resumeText, targetRole }),
-  });
+export async function reviewResumeWithATS(
+  resumeText: string,
+  targetRole: string,
+  selectedJob?: {
+    id?: string;
+    title: string;
+    company?: string;
+    location?: string;
+    requiredSkills?: string[];
+    eligibility?: string;
+    description?: string;
+  } | null
+) {
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/resume-review',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ resumeText, targetRole, selectedJob: selectedJob || null }),
+    },
+    55000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'ATS resume analysis failed');
@@ -130,11 +297,16 @@ export async function reviewResumeWithATS(resumeText: string, targetRole: string
 }
 
 export async function generateResumeFromProfile(userProfile: any, targetRole: string = 'Software Intern') {
-  const res = await fetch('/api/ai/resume-generate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ userProfile, targetRole }),
-  });
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/resume-generate',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ userProfile, targetRole }),
+    },
+    55000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Failed to generate resume with AI');
@@ -143,11 +315,16 @@ export async function generateResumeFromProfile(userProfile: any, targetRole: st
 }
 
 export async function enhanceResumeBullet(bulletPoint: string, targetRole: string = 'Software Intern') {
-  const res = await fetch('/api/ai/resume-enhance', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ bulletPoint, targetRole }),
-  });
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/resume-enhance',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ bulletPoint, targetRole }),
+    },
+    55000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Failed to enhance bullet point');
@@ -155,12 +332,25 @@ export async function enhanceResumeBullet(bulletPoint: string, targetRole: strin
   return data;
 }
 
-export async function practiceMockInterview(role: string, question: string, answer: string, stage: string, language: string = 'English') {
-  const res = await fetch('/api/ai/mock-interview', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ role, question, answer, stage, language }),
-  });
+export async function practiceMockInterview(
+  role: string,
+  question: string,
+  answer: string,
+  stage: string,
+  language: string = 'English',
+  difficulty: MentorDifficulty = 'Intermediate',
+  userContext?: Partial<UserProfile>
+) {
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/mock-interview',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ role, question, answer, stage, language, difficulty, userContext }),
+    },
+    55000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Mock interview evaluation failed');
@@ -168,12 +358,24 @@ export async function practiceMockInterview(role: string, question: string, answ
   return data;
 }
 
-export async function generateInterviewQuestion(role: string, stage: string, questionNumber: number = 1, language: string = 'English') {
-  const res = await fetch('/api/ai/interview-question', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ role, stage, questionNumber, language }),
-  });
+export async function generateInterviewQuestion(
+  role: string,
+  stage: string,
+  questionNumber: number = 1,
+  language: string = 'English',
+  difficulty: MentorDifficulty = 'Intermediate',
+  userContext?: Partial<UserProfile>
+) {
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/interview-question',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ role, stage, questionNumber, language, difficulty, userContext }),
+    },
+    55000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Failed to generate interview question');
@@ -181,12 +383,23 @@ export async function generateInterviewQuestion(role: string, stage: string, que
   return data;
 }
 
-export async function generateCareerRoadmap(careerGoal: string, currentLevel: string, language: string = 'English') {
-  const res = await fetch('/api/ai/roadmap', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ careerGoal, currentLevel, language }),
-  });
+export async function generateCareerRoadmap(
+  careerGoal: string,
+  currentLevel: string,
+  language: string = 'English',
+  userContext?: Partial<UserProfile>,
+  availableCourses?: Array<{ id?: string; title: string }>
+) {
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/roadmap',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ careerGoal, currentLevel, language, userContext, availableCourses }),
+    },
+    55000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Failed to generate career roadmap');
@@ -194,12 +407,31 @@ export async function generateCareerRoadmap(careerGoal: string, currentLevel: st
   return data;
 }
 
-export async function generatePersonalizedLearningPlan(targetSkillOrRole: string, weeklyHours: number = 10, language: string = 'English', userSkills: string[] = []) {
-  const res = await fetch('/api/ai/learning-plan', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ targetSkillOrRole, weeklyHours, language, userSkills }),
-  });
+export async function generatePersonalizedLearningPlan(
+  targetSkillOrRole: string,
+  weeklyHours: number = 10,
+  language: string = 'English',
+  userSkills: string[] = [],
+  availableCourses?: Array<{ id?: string; title: string }>,
+  userContext?: Partial<UserProfile>
+) {
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/learning-plan',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        targetSkillOrRole,
+        weeklyHours,
+        language,
+        userSkills,
+        availableCourses,
+        userContext,
+      }),
+    },
+    55000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Failed to generate learning plan');
@@ -208,11 +440,16 @@ export async function generatePersonalizedLearningPlan(targetSkillOrRole: string
 }
 
 export async function fetchPersonalizedRecommendations(studentProfile: any) {
-  const res = await fetch('/api/external/recommendations', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ studentProfile }),
-  });
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/external/recommendations',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ studentProfile }),
+    },
+    30000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Recommendations request failed');
@@ -222,11 +459,16 @@ export async function fetchPersonalizedRecommendations(studentProfile: any) {
 
 export async function translateText(text: string, targetLanguage: string): Promise<string> {
   if (!text || targetLanguage === 'English') return text;
-  const res = await fetch('/api/ai/translate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, targetLanguage }),
-  });
+  const headers = await getAiAuthHeaders();
+  const res = await fetchWithTimeout(
+    '/api/ai/translate',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ text, targetLanguage }),
+    },
+    45000
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'Translation failed');

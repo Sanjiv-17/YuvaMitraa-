@@ -21,7 +21,7 @@ import { useApp } from '../../context/AppContext';
 import { generateCareerRoadmap } from '../../services/api';
 
 export const CareerRoadmap: React.FC = () => {
-  const { setActiveTab, user, updateUser } = useApp();
+  const { setActiveTab, user, updateUser, courses, language } = useApp();
 
   const presets = [
     'Frontend React Developer',
@@ -32,7 +32,7 @@ export const CareerRoadmap: React.FC = () => {
     'UI/UX Product Designer'
   ];
 
-  const [careerGoal, setCareerGoal] = useState(presets[0]);
+  const [careerGoal, setCareerGoal] = useState(user?.preferredRoles?.[0] || presets[0]);
   const [currentLevel, setCurrentLevel] = useState('Beginner');
   const [isGenerating, setIsGenerating] = useState(false);
   const [roadmapError, setRoadmapError] = useState<string | null>(null);
@@ -109,11 +109,23 @@ export const CareerRoadmap: React.FC = () => {
   };
 
   const handleGenerate = async (customGoal?: string) => {
+    if (isGenerating) return;
     const goal = customGoal || careerGoal;
     setIsGenerating(true);
     setRoadmapError(null);
     try {
-      const data = await generateCareerRoadmap(goal, currentLevel);
+      const data = await generateCareerRoadmap(
+        goal,
+        currentLevel,
+        language === 'Kannada' ? 'Kannada' : language === 'Hindi' ? 'Hindi' : 'English',
+        {
+          branch: user?.branch,
+          education: user?.education,
+          skills: user?.skills || [],
+          interests: user?.interests || [],
+        },
+        courses.map((c) => ({ id: c.id, title: c.title }))
+      );
       setRoadmap(data);
     } catch (err: any) {
       setRoadmapError(err?.message || 'Failed to generate AI career roadmap. Please try again.');

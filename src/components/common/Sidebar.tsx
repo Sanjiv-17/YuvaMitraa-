@@ -12,7 +12,8 @@ import {
   User, 
   Building2, 
   Sparkles,
-  ChevronRight
+  ChevronRight,
+  GraduationCap
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 
@@ -32,6 +33,8 @@ export const Sidebar: React.FC = () => {
 
   const navItems: NavItem[] = [
     { id: homeTarget, label: isExperienced ? 'Career Hub' : 'Home', icon: Home },
+    { id: 'student-mode', label: 'Student Mode', icon: GraduationCap, badge: 'Projects' },
+    { id: 'career-guidance', label: 'Career Guidance', icon: Compass, ai: true },
     { id: 'learn', label: 'Learn', icon: BookOpen, count: certificates.length },
     { id: 'opportunities', label: 'Opportunities', icon: Briefcase, count: applications.length, badge: 'Active' },
     { id: 'ai-assistant', label: 'AI Assistant', icon: Sparkles, ai: true },
@@ -67,7 +70,9 @@ export const Sidebar: React.FC = () => {
               onClick={() => setActiveTab(item.id)}
               className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition-all group cursor-pointer ${
                 isActive
-                  ? 'bg-[#FF7A00] text-white shadow-md shadow-orange-500/20 font-semibold'
+                  ? item.id === 'student-mode'
+                    ? 'bg-gradient-to-r from-blue-600 to-purple-600 text-white shadow-md shadow-blue-600/20 font-semibold'
+                    : 'bg-[#FF7A00] text-white shadow-md shadow-orange-500/20 font-semibold'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-[#E6F4FF] dark:hover:bg-slate-800 hover:text-[#0284C7] dark:hover:text-sky-400'
               }`}
             >

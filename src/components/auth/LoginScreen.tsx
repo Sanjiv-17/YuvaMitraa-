@@ -573,152 +573,174 @@ export const LoginScreen: React.FC = () => {
 
   const [logoLoadFailed, setLogoLoadFailed] = useState(false);
 
+  // Keep focused input comfortably visible above mobile on-screen keyboards
+  const handleInputFocus = (e: React.FocusEvent<HTMLInputElement>) => {
+    const el = e.currentTarget;
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      window.setTimeout(() => {
+        try {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } catch {
+          // Ignore on older browsers
+        }
+      }, 220);
+    }
+  };
+
   const brandWelcomeCopy =
     mode === 'register'
       ? {
-          eyebrow: 'Start your career journey',
+          eyebrow: 'National Youth Career & Skill Gateway',
           heading: 'Build skills and land verified internships across India.',
+          mobileIntro: 'AI-matched internships, verified courses, and ATS resume tools in one place.',
           description:
             'Create your YuvaMitraa account to receive AI-matched internship recommendations, track resume updates, and earn QR-verifiable certificates.',
         }
       : mode === 'forgot'
       ? {
-          eyebrow: 'Account recovery',
+          eyebrow: 'National Youth Career & Skill Gateway',
           heading: 'Regain secure access to your YuvaMitraa workspace.',
+          mobileIntro: 'Reset your password securely and pick up right where you left off.',
           description:
             'We will send a verified password reset link to your registered email address so you can pick up right where you left off.',
         }
       : {
           eyebrow: 'National Youth Career & Skill Gateway',
           heading: 'Welcome back to your personalized career launchpad.',
+          mobileIntro: 'AI-matched internships, verified courses, and ATS resume tools in one place.',
           description:
             'Sign in to explore AI-matched internships, practice industry skills, audit your resume for ATS readiness, and manage your applications in one place.',
         };
 
   return (
-    <div className="ym-auth-page font-['Poppins',sans-serif]">
+    <div className="ym-auth-page">
       <div className="ym-auth-shell">
         {/* ============================================================ */}
-        {/* LEFT COLUMN (Desktop/Tablet Landscape) / TOP HEADER (Mobile) */}
+        {/* NAVY BRAND PANEL (Left 55% Desktop / Below Form on Mobile)   */}
         {/* ============================================================ */}
         <aside className="ym-auth-brand-panel" aria-label="About YuvaMitraa">
-          <div className="space-y-5 lg:space-y-7">
-            {/* Prominent YuvaMitraa Logo & Brand Identity */}
-            <div className="flex items-center gap-3">
-              {!logoLoadFailed ? (
-                <img
-                  src="/logo.png"
-                  alt="YuvaMitraa Logo"
-                  referrerPolicy="no-referrer"
-                  onError={() => setLogoLoadFailed(true)}
-                  className="w-11 h-11 lg:w-12 lg:h-12 rounded-xl object-contain bg-white/95 p-1 shadow-md shrink-0"
-                />
-              ) : (
-                <div className="w-11 h-11 lg:w-12 lg:h-12 rounded-xl bg-[#FF7A00] text-white font-bold text-lg flex items-center justify-center shadow-md shrink-0">
-                  YM
+          <div className="ym-auth-brand-inner">
+            <div className="space-y-6 lg:space-y-8">
+              {/* Prominent YuvaMitraa Logo & Brand Identity */}
+              <div className="flex items-center gap-3.5">
+                {!logoLoadFailed ? (
+                  <img
+                    src="/logo.png"
+                    alt="YuvaMitraa Logo"
+                    referrerPolicy="no-referrer"
+                    onError={() => setLogoLoadFailed(true)}
+                    className="w-11 h-11 lg:w-12 lg:h-12 rounded-[10px] object-contain bg-white/95 p-1 shadow-md shrink-0"
+                  />
+                ) : (
+                  <div className="w-11 h-11 lg:w-12 lg:h-12 rounded-[10px] bg-[#f08a3c] text-white font-bold text-lg flex items-center justify-center shadow-md shrink-0">
+                    YM
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="text-xl lg:text-2xl font-bold tracking-tight text-white leading-none">
+                    Yuva<span className="text-[#f08a3c]">Mitraa</span>
+                  </div>
+                  <p className="text-xs text-slate-300 mt-1 leading-snug">
+                    Youth Skill Development &amp; Internship Gateway
+                  </p>
                 </div>
-              )}
-              <div className="min-w-0">
-                <div className="text-xl lg:text-2xl font-bold tracking-tight text-white leading-none">
-                  Yuva<span className="text-[#FF7A00]">Mitraa</span>
-                </div>
-                <p className="text-xs text-slate-300 mt-1 truncate">
-                  Youth Skill Development &amp; Internship Gateway
+              </div>
+
+              {/* Eyebrow Tag, Headline & Intro */}
+              <div className="ym-auth-brand-details space-y-3">
+                <p className="text-xs font-semibold text-[#f08a3c] tracking-wide">
+                  {brandWelcomeCopy.eyebrow}
+                </p>
+                <h1
+                  className="text-2xl sm:text-[28px] lg:text-[34px] font-bold text-white leading-[1.2] tracking-tight"
+                  style={{ textWrap: 'balance' }}
+                >
+                  {brandWelcomeCopy.heading}
+                </h1>
+                <p className="ym-auth-brand-intro-mobile text-xs sm:text-sm text-slate-300 leading-relaxed">
+                  {brandWelcomeCopy.mobileIntro}
+                </p>
+                <p className="ym-auth-brand-intro-full text-sm text-slate-300 leading-relaxed max-w-lg">
+                  {brandWelcomeCopy.description}
                 </p>
               </div>
             </div>
 
-            {/* Welcome Headline & Short Platform Description (Tablet & Desktop) */}
-            <div className="ym-auth-brand-details space-y-3">
-              <p className="text-xs font-semibold text-[#FF9B3D] tracking-wide">
-                {brandWelcomeCopy.eyebrow}
-              </p>
-              <h1
-                className="text-2xl lg:text-[32px] font-bold text-white leading-[1.2] tracking-tight"
-                style={{ textWrap: 'balance' }}
-              >
-                {brandWelcomeCopy.heading}
-              </h1>
-              <p className="text-sm text-slate-300 leading-relaxed max-w-md">
-                {brandWelcomeCopy.description}
-              </p>
-            </div>
-          </div>
+            {/* Three Core Features (Hidden below 600px on phones) */}
+            <div className="ym-auth-brand-highlights border-t border-white/12 pt-6 space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-white">
+                  01. AI-Powered Internship Matching
+                </h2>
+                <p className="text-xs text-slate-300/80 leading-relaxed">
+                  Weighted recommendations calibrated to your skills, branch, interests, and location preferences.
+                </p>
+              </div>
 
-          {/* Core Platform Highlights (Desktop & Tablet Landscape) */}
-          <div className="ym-auth-brand-highlights border-t border-white/10 pt-6 space-y-4">
-            <div className="space-y-1">
-              <h2 className="text-sm font-semibold text-white">
-                01. AI-Powered Internship Matching
-              </h2>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Weighted recommendations calibrated to your skills, branch, interests, and location preferences.
-              </p>
-            </div>
+              <div className="border-t border-white/12 pt-4 space-y-1">
+                <h2 className="text-sm font-semibold text-white">
+                  02. Verified Courses &amp; Digital Credentials
+                </h2>
+                <p className="text-xs text-slate-300/80 leading-relaxed">
+                  Structured skill paths, coding practice, and QR-verified digital certificates stored under your account.
+                </p>
+              </div>
 
-            <div className="border-t border-white/10 pt-4 space-y-1">
-              <h2 className="text-sm font-semibold text-white">
-                02. Verified Courses &amp; Digital Credentials
-              </h2>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Structured skill paths, coding practice, and QR-verified digital certificates stored under your account.
-              </p>
+              <div className="border-t border-white/12 pt-4 space-y-1">
+                <h2 className="text-sm font-semibold text-white">
+                  03. ATS Resume Analyzer &amp; Career Mentor
+                </h2>
+                <p className="text-xs text-slate-300/80 leading-relaxed">
+                  Upload or build resumes with automatic update tracking, instant ATS scoring, and interview readiness tools.
+                </p>
+              </div>
             </div>
 
-            <div className="border-t border-white/10 pt-4 space-y-1">
-              <h2 className="text-sm font-semibold text-white">
-                03. ATS Resume Analyzer &amp; Career Mentor
-              </h2>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Upload or build resumes with automatic update tracking, instant ATS scoring, and interview readiness tools.
+            {/* Editorial Footer */}
+            <div className="ym-auth-brand-footer border-t border-white/12 pt-5 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-200 font-medium">
+                <span>Students</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span>Recruiters</span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span>Experienced Professionals</span>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Secured with Firebase Authentication &amp; private per-user account isolation
               </p>
             </div>
-          </div>
-
-          {/* Quiet Editorial Footer (Desktop & Tablet Landscape) */}
-          <div className="ym-auth-brand-footer border-t border-white/10 pt-5 space-y-2">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-300">
-              <span>Students</span>
-              <span aria-hidden="true" className="text-slate-600">·</span>
-              <span>Recruiters</span>
-              <span aria-hidden="true" className="text-slate-600">·</span>
-              <span>Experienced Professionals</span>
-            </div>
-            <p className="text-[11px] text-slate-400">
-              Secured with Firebase Authentication &amp; private per-user account isolation.
-            </p>
           </div>
         </aside>
 
         {/* ============================================================ */}
-        {/* RIGHT COLUMN (Desktop/Tablet Landscape) / MAIN CARD (Mobile) */}
+        {/* FORM PANEL (Right 45% Desktop / First Above-the-Fold Mobile) */}
         {/* ============================================================ */}
         <main className="ym-auth-form-panel">
           <div className="ym-auth-form-inner">
             {/* Form Section Heading */}
             <div className="mb-5 sm:mb-6">
-              <h2 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+              <h2 className="ym-auth-heading text-[22px] sm:text-2xl">
                 {mode === 'login'
                   ? 'Sign in to your account'
                   : mode === 'register'
-                  ? 'Create your free account'
+                  ? 'Create your account'
                   : 'Reset your password'}
               </h2>
-              <p className="text-xs sm:text-sm text-slate-500 mt-1 leading-relaxed">
+              <p className="ym-auth-subtitle text-xs sm:text-sm mt-1.5">
                 {mode === 'login'
                   ? 'Enter your credentials to access your personalized dashboard.'
                   : mode === 'register'
-                  ? 'Join YuvaMitraa as a student, recruiter, or experienced candidate.'
+                  ? 'Join YuvaMitraa as a student, recruiter, or experienced professional.'
                   : 'Enter your registered email address to receive a password reset link.'}
               </p>
             </div>
 
-            {/* Segmented Switcher between Sign In & Create Account */}
+            {/* Segmented Switcher: Sign In / Create Account */}
             {mode !== 'forgot' && (
               <div
                 role="tablist"
                 aria-label="Authentication mode"
-                className="ym-auth-tabs grid grid-cols-2 p-1 rounded-xl mb-6"
+                className="ym-auth-tabs mb-6"
               >
                 <button
                   type="button"
@@ -729,10 +751,8 @@ export const LoginScreen: React.FC = () => {
                     setErrorInfo(null);
                     setSuccessMessage(null);
                   }}
-                  className={`min-h-[40px] py-2 px-3 text-xs sm:text-sm font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
-                    mode === 'login'
-                      ? 'bg-[#FF7A00] text-white shadow-xs'
-                      : 'ym-auth-tab-idle'
+                  className={`ym-auth-tab ${
+                    mode === 'login' ? 'ym-auth-tab--active' : 'ym-auth-tab--idle'
                   }`}
                 >
                   Sign In
@@ -746,10 +766,8 @@ export const LoginScreen: React.FC = () => {
                     setErrorInfo(null);
                     setSuccessMessage(null);
                   }}
-                  className={`min-h-[40px] py-2 px-3 text-xs sm:text-sm font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
-                    mode === 'register'
-                      ? 'bg-[#FF7A00] text-white shadow-xs'
-                      : 'ym-auth-tab-idle'
+                  className={`ym-auth-tab ${
+                    mode === 'register' ? 'ym-auth-tab--active' : 'ym-auth-tab--idle'
                   }`}
                 >
                   Create Account
@@ -757,28 +775,29 @@ export const LoginScreen: React.FC = () => {
               </div>
             )}
 
-            {/* Exact Firebase Error Alert */}
+            {/* Inline Firebase Error Alert */}
             {errorInfo && (
               <div
                 role="alert"
-                className="mb-5 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-700 text-rose-900 dark:text-rose-100 text-xs ym-auth-panel-fade relative"
+                aria-live="assertive"
+                className="ym-auth-alert-error mb-5 p-4 text-xs ym-auth-panel-fade relative"
               >
                 <div className="flex items-start gap-3">
-                  <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                  <div className="flex-1 min-w-0 pr-6">
+                  <AlertCircle className="ym-auth-alert-error-icon w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="flex-1 min-w-0 pr-9">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="font-bold text-rose-900 dark:text-white text-xs sm:text-sm leading-tight">
+                      <h3 className="ym-auth-alert-error-title font-bold text-xs sm:text-sm leading-tight">
                         Authentication Issue
                       </h3>
-                      <span className="font-mono text-[10px] text-rose-600 dark:text-rose-300">
+                      <span className="font-mono text-[10px] opacity-85">
                         {errorInfo.code}
                       </span>
                     </div>
-                    <p className="text-rose-800 dark:text-rose-200 mt-1 leading-relaxed">
+                    <p className="mt-1 leading-relaxed">
                       {errorInfo.message}
                     </p>
                     {errorInfo.solution && (
-                      <p className="mt-2 pt-2 border-t border-rose-200/80 dark:border-rose-800/80 text-[11px] text-rose-700 dark:text-rose-200 leading-relaxed">
+                      <p className="ym-auth-alert-error-divider mt-2 pt-2 text-[11px] opacity-90 leading-relaxed">
                         <span className="font-semibold">Tip: </span>
                         {errorInfo.solution}
                       </p>
@@ -791,7 +810,7 @@ export const LoginScreen: React.FC = () => {
                           setMode('register');
                           setErrorInfo(null);
                         }}
-                        className="mt-2.5 px-3 py-2 bg-[#FF7A00] hover:bg-[#E06900] text-white font-semibold text-xs rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                        className="ym-auth-btn ym-auth-primary-btn mt-2.5 px-3.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <span className="truncate max-w-[220px]">Create Account with {loginEmail}</span>
                         <ArrowRight className="w-3.5 h-3.5 shrink-0" />
@@ -801,7 +820,7 @@ export const LoginScreen: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setErrorInfo(null)}
-                    className="absolute top-3 right-3 p-1 text-rose-500 hover:text-rose-800 dark:text-rose-400 dark:hover:text-white transition-colors cursor-pointer"
+                    className="ym-auth-icon-btn ym-auth-alert-error-icon absolute top-1.5 right-1.5"
                     aria-label="Dismiss error"
                   >
                     <X className="w-4 h-4" />
@@ -810,18 +829,19 @@ export const LoginScreen: React.FC = () => {
               </div>
             )}
 
-            {/* Success Message Banner */}
+            {/* Inline Success Banner */}
             {successMessage && (
               <div
                 role="status"
-                className="mb-5 p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 text-xs ym-auth-panel-fade flex items-start gap-3"
+                aria-live="polite"
+                className="ym-auth-alert-success mb-5 p-4 text-xs ym-auth-panel-fade flex items-start gap-3"
               >
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                <CheckCircle2 className="ym-auth-alert-success-icon w-4 h-4 shrink-0 mt-0.5" />
                 <div className="flex-1 min-w-0">
-                  <h3 className="font-bold text-emerald-900 dark:text-white text-xs sm:text-sm">
+                  <h3 className="ym-auth-alert-success-title font-bold text-xs sm:text-sm">
                     Success
                   </h3>
-                  <p className="text-emerald-800 dark:text-emerald-200 mt-1 leading-relaxed">
+                  <p className="mt-1 leading-relaxed">
                     {successMessage}
                   </p>
                 </div>
@@ -829,29 +849,31 @@ export const LoginScreen: React.FC = () => {
             )}
 
             {/* ---------------------------------------------------- */}
-            {/* VIEW 1: SIGN IN (EMAIL + PASSWORD)                   */}
+            {/* VIEW 1: SIGN IN (EMAIL + PASSWORD + GOOGLE)          */}
             {/* ---------------------------------------------------- */}
             {mode === 'login' && (
-              <form onSubmit={handleLoginSubmit} className="space-y-4 ym-auth-panel-fade">
+              <form onSubmit={handleLoginSubmit} noValidate className="space-y-4 ym-auth-panel-fade">
                 {/* Email Address */}
                 <div>
-                  <label
-                    htmlFor="ym-login-email"
-                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    Email Address
+                  <label htmlFor="ym-login-email" className="ym-auth-label block mb-1.5">
+                    Email address
                   </label>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                    <div className="ym-auth-input-icon absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
                       <Mail className="w-4 h-4" />
                     </div>
                     <input
                       id="ym-login-email"
                       type="email"
+                      inputMode="email"
+                      autoComplete="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={loginEmail}
                       onChange={(e) => setLoginEmail(e.target.value)}
+                      onFocus={handleInputFocus}
                       placeholder="name@example.com"
-                      autoComplete="email"
                       required
                       className="ym-auth-input pl-10 pr-4 py-2.5"
                     />
@@ -860,11 +882,8 @@ export const LoginScreen: React.FC = () => {
 
                 {/* Password */}
                 <div>
-                  <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <label
-                      htmlFor="ym-login-password"
-                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
-                    >
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label htmlFor="ym-login-password" className="ym-auth-label block">
                       Password
                     </label>
                     <button
@@ -875,54 +894,58 @@ export const LoginScreen: React.FC = () => {
                         setErrorInfo(null);
                         setSuccessMessage(null);
                       }}
-                      className="text-xs text-[#FF7A00] hover:text-[#E06900] font-semibold transition-colors cursor-pointer py-0.5"
+                      className="ym-auth-link-btn -mr-1.5"
                     >
-                      Forgot Password?
+                      Forgot password?
                     </button>
                   </div>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                    <div className="ym-auth-input-icon absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
                       <Lock className="w-4 h-4" />
                     </div>
                     <input
                       id="ym-login-password"
                       type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
                       value={loginPassword}
                       onChange={(e) => setLoginPassword(e.target.value)}
+                      onFocus={handleInputFocus}
                       placeholder="Enter your password"
-                      autoComplete="current-password"
                       required
                       className="ym-auth-input pl-10 pr-12 py-2.5"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword(!showPassword)}
-                      className="absolute inset-y-0 right-0 w-11 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      className="ym-auth-icon-btn absolute inset-y-0 right-0 my-auto"
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      aria-pressed={showPassword}
                     >
                       {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
                 </div>
 
-                {/* Remember Me */}
-                <div className="flex items-center justify-between pt-0.5">
-                  <label className="inline-flex items-center gap-2.5 text-xs sm:text-[13px] text-slate-600 dark:text-slate-300 cursor-pointer py-1">
-                    <input
-                      type="checkbox"
-                      checked={rememberMe}
-                      onChange={(e) => setRememberMe(e.target.checked)}
-                      className="w-4 h-4 rounded-sm border-slate-300 dark:border-slate-600 text-[#FF7A00] focus:ring-[#FF7A00] accent-[#FF7A00] cursor-pointer"
-                    />
+                {/* Remember this device */}
+                <div className="flex items-center justify-between">
+                  <label className="ym-auth-checkbox-row">
+                    <span className="ym-auth-checkbox-hit">
+                      <input
+                        type="checkbox"
+                        checked={rememberMe}
+                        onChange={(e) => setRememberMe(e.target.checked)}
+                        className="ym-auth-checkbox"
+                      />
+                    </span>
                     <span>Remember this device</span>
                   </label>
                 </div>
 
-                {/* Primary Submit Button */}
+                {/* Primary Sign In Button */}
                 <button
                   type="submit"
                   disabled={isLoading || isGoogleLoading}
-                  className="ym-auth-btn w-full py-3 px-4 bg-[#FF7A00] hover:bg-[#E06900] text-white font-semibold text-sm rounded-xl shadow-md shadow-[#FF7A00]/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="ym-auth-btn ym-auth-primary-btn w-full py-3 px-4 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {isLoading ? (
                     <>
@@ -931,8 +954,8 @@ export const LoginScreen: React.FC = () => {
                     </>
                   ) : (
                     <>
-                      <span>Sign In</span>
-                      <ArrowRight className="w-4 h-4" />
+                      <span>Sign in</span>
+                      <ArrowRight className="w-4 h-4" aria-hidden="true" />
                     </>
                   )}
                 </button>
@@ -954,10 +977,10 @@ export const LoginScreen: React.FC = () => {
                   type="button"
                   onClick={handleGoogleSignInClick}
                   disabled={isLoading || isGoogleLoading}
-                  className="ym-auth-btn ym-auth-google-btn w-full py-2.5 px-4 rounded-xl text-sm font-medium flex items-center justify-center gap-3 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="ym-auth-btn ym-auth-google-btn w-full py-2.5 px-4 text-sm font-medium flex items-center justify-center gap-3 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {isGoogleLoading ? (
-                    <Loader2 className="w-4 h-4 animate-spin text-[#FF7A00]" />
+                    <Loader2 className="w-4 h-4 animate-spin text-[#f08a3c]" />
                   ) : (
                     <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
                       <path
@@ -984,29 +1007,28 @@ export const LoginScreen: React.FC = () => {
             )}
 
             {/* ---------------------------------------------------- */}
-            {/* VIEW 2: REGISTRATION (NAME, EMAIL, PASSWORD, CONFIRM)*/}
+            {/* VIEW 2: CREATE ACCOUNT                               */}
             {/* ---------------------------------------------------- */}
             {mode === 'register' && (
-              <form onSubmit={handleRegisterSubmit} className="space-y-3.5 ym-auth-panel-fade">
+              <form onSubmit={handleRegisterSubmit} noValidate className="space-y-3.5 ym-auth-panel-fade">
                 {/* Full Name */}
                 <div>
-                  <label
-                    htmlFor="ym-reg-name"
-                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    Full Name
+                  <label htmlFor="ym-reg-name" className="ym-auth-label block mb-1.5">
+                    Full name
                   </label>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                    <div className="ym-auth-input-icon absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
                       <User className="w-4 h-4" />
                     </div>
                     <input
                       id="ym-reg-name"
                       type="text"
+                      autoComplete="name"
+                      autoCapitalize="words"
                       value={regName}
                       onChange={(e) => setRegName(e.target.value)}
+                      onFocus={handleInputFocus}
                       placeholder="Enter your full name"
-                      autoComplete="name"
                       required
                       className="ym-auth-input pl-10 pr-4 py-2.5"
                     />
@@ -1015,58 +1037,59 @@ export const LoginScreen: React.FC = () => {
 
                 {/* Email Address */}
                 <div>
-                  <label
-                    htmlFor="ym-reg-email"
-                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    Email Address
+                  <label htmlFor="ym-reg-email" className="ym-auth-label block mb-1.5">
+                    Email address
                   </label>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                    <div className="ym-auth-input-icon absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
                       <Mail className="w-4 h-4" />
                     </div>
                     <input
                       id="ym-reg-email"
                       type="email"
+                      inputMode="email"
+                      autoComplete="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={regEmail}
                       onChange={(e) => setRegEmail(e.target.value)}
+                      onFocus={handleInputFocus}
                       placeholder="name@example.com"
-                      autoComplete="email"
                       required
                       className="ym-auth-input pl-10 pr-4 py-2.5"
                     />
                   </div>
                 </div>
 
-                {/* Password + Confirm Password (1-col mobile, 2-col tablet/desktop) */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                {/* Password & Confirm Password (full-width stacked for comfortable 16px input at every viewport width) */}
+                <div className="space-y-3.5">
                   <div>
-                    <label
-                      htmlFor="ym-reg-password"
-                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                    >
-                      Password <span className="font-normal text-slate-400">(6+ chars)</span>
+                    <label htmlFor="ym-reg-password" className="ym-auth-label block mb-1.5">
+                      Password <span className="font-normal opacity-75">(6+ chars)</span>
                     </label>
                     <div className="relative">
-                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                      <div className="ym-auth-input-icon absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
                         <Lock className="w-4 h-4" />
                       </div>
                       <input
                         id="ym-reg-password"
                         type={showPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
                         value={regPassword}
                         onChange={(e) => setRegPassword(e.target.value)}
+                        onFocus={handleInputFocus}
                         placeholder="Create password"
-                        autoComplete="new-password"
                         required
                         minLength={6}
-                        className="ym-auth-input pl-10 pr-11 py-2.5"
+                        className="ym-auth-input pl-10 pr-12 py-2.5"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword(!showPassword)}
-                        className="absolute inset-y-0 right-0 w-10 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                        className="ym-auth-icon-btn absolute inset-y-0 right-0 my-auto"
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        aria-pressed={showPassword}
                       >
                         {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
@@ -1074,36 +1097,35 @@ export const LoginScreen: React.FC = () => {
                   </div>
 
                   <div>
-                    <label
-                      htmlFor="ym-reg-confirm-password"
-                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                    >
-                      Confirm Password
+                    <label htmlFor="ym-reg-confirm-password" className="ym-auth-label block mb-1.5">
+                      Confirm password
                     </label>
                     <div className="relative">
-                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                      <div className="ym-auth-input-icon absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
                         <KeyRound className="w-4 h-4" />
                       </div>
                       <input
                         id="ym-reg-confirm-password"
                         type={showConfirmPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
                         value={regConfirmPassword}
                         onChange={(e) => setRegConfirmPassword(e.target.value)}
+                        onFocus={handleInputFocus}
                         placeholder="Re-enter password"
-                        autoComplete="new-password"
                         required
                         minLength={6}
-                        className={`ym-auth-input pl-10 pr-11 py-2.5 ${
+                        className={`ym-auth-input pl-10 pr-12 py-2.5 ${
                           regConfirmPassword && regPassword !== regConfirmPassword
-                            ? '!border-rose-500 focus:!ring-rose-500/20'
+                            ? '!border-rose-500'
                             : ''
                         }`}
                       />
                       <button
                         type="button"
                         onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                        className="absolute inset-y-0 right-0 w-10 flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                        className="ym-auth-icon-btn absolute inset-y-0 right-0 my-auto"
                         aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                        aria-pressed={showConfirmPassword}
                       >
                         {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
@@ -1133,17 +1155,15 @@ export const LoginScreen: React.FC = () => {
                   </p>
                 )}
 
-                {/* Role Selection Toggle (Student, Recruiter, Experienced Candidate only) */}
+                {/* Role Selection Toggle */}
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    I am registering as:
-                  </label>
-                  <div className="grid grid-cols-3 gap-2">
+                  <span className="ym-auth-label block mb-1.5">I am registering as:</span>
+                  <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
                     <button
                       type="button"
                       onClick={() => setRegRole('student')}
                       aria-pressed={regRole === 'student'}
-                      className={`ym-auth-role-btn min-h-[58px] py-2 px-2 rounded-xl text-xs font-medium flex flex-col items-center justify-center gap-1 transition-all cursor-pointer min-w-0 ${
+                      className={`ym-auth-role-btn py-2 px-1.5 text-[11px] sm:text-xs font-medium flex flex-col items-center justify-center gap-1 transition-all cursor-pointer min-w-0 ${
                         regRole === 'student' ? 'ym-auth-role-btn--active' : ''
                       }`}
                     >
@@ -1154,7 +1174,7 @@ export const LoginScreen: React.FC = () => {
                       type="button"
                       onClick={() => setRegRole('recruiter')}
                       aria-pressed={regRole === 'recruiter'}
-                      className={`ym-auth-role-btn min-h-[58px] py-2 px-2 rounded-xl text-xs font-medium flex flex-col items-center justify-center gap-1 transition-all cursor-pointer min-w-0 ${
+                      className={`ym-auth-role-btn py-2 px-1.5 text-[11px] sm:text-xs font-medium flex flex-col items-center justify-center gap-1 transition-all cursor-pointer min-w-0 ${
                         regRole === 'recruiter' ? 'ym-auth-role-btn--active' : ''
                       }`}
                     >
@@ -1166,7 +1186,7 @@ export const LoginScreen: React.FC = () => {
                       onClick={() => setRegRole('experienced')}
                       aria-pressed={regRole === 'experienced'}
                       aria-label="Experienced Candidate"
-                      className={`ym-auth-role-btn min-h-[58px] py-2 px-1.5 rounded-xl text-xs font-medium flex flex-col items-center justify-center gap-1 transition-all cursor-pointer min-w-0 ${
+                      className={`ym-auth-role-btn py-2 px-1 text-[11px] sm:text-xs font-medium flex flex-col items-center justify-center gap-1 transition-all cursor-pointer min-w-0 ${
                         regRole === 'experienced' ? 'ym-auth-role-btn--active' : ''
                       }`}
                     >
@@ -1178,12 +1198,9 @@ export const LoginScreen: React.FC = () => {
 
                 {/* Conditional Experienced Candidate Fields */}
                 {regRole === 'experienced' && (
-                  <div className="pt-2 border-t border-slate-200 dark:border-slate-700 grid grid-cols-1 md:grid-cols-2 gap-3 ym-auth-panel-fade">
+                  <div className="pt-2 ym-auth-divider-line grid grid-cols-1 sm:grid-cols-2 gap-3 ym-auth-panel-fade">
                     <div>
-                      <label
-                        htmlFor="ym-reg-current-role"
-                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                      >
+                      <label htmlFor="ym-reg-current-role" className="ym-auth-label block mb-1">
                         Current / Previous Role
                       </label>
                       <input
@@ -1191,15 +1208,13 @@ export const LoginScreen: React.FC = () => {
                         type="text"
                         value={regCurrentRole}
                         onChange={(e) => setRegCurrentRole(e.target.value)}
+                        onFocus={handleInputFocus}
                         placeholder="e.g. Software Engineer"
-                        className="ym-auth-input px-3.5 py-2"
+                        className="ym-auth-input px-3.5 py-2.5"
                       />
                     </div>
                     <div>
-                      <label
-                        htmlFor="ym-reg-years-exp"
-                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                      >
+                      <label htmlFor="ym-reg-years-exp" className="ym-auth-label block mb-1">
                         Years of Experience
                       </label>
                       <input
@@ -1207,8 +1222,9 @@ export const LoginScreen: React.FC = () => {
                         type="text"
                         value={regYearsExperience}
                         onChange={(e) => setRegYearsExperience(e.target.value)}
+                        onFocus={handleInputFocus}
                         placeholder="e.g. 3 years"
-                        className="ym-auth-input px-3.5 py-2"
+                        className="ym-auth-input px-3.5 py-2.5"
                       />
                     </div>
                   </div>
@@ -1216,12 +1232,9 @@ export const LoginScreen: React.FC = () => {
 
                 {/* Conditional Recruiter Fields */}
                 {regRole === 'recruiter' && (
-                  <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-3 ym-auth-panel-fade">
+                  <div className="pt-2 ym-auth-divider-line space-y-3 ym-auth-panel-fade">
                     <div>
-                      <label
-                        htmlFor="ym-reg-company"
-                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                      >
+                      <label htmlFor="ym-reg-company" className="ym-auth-label block mb-1">
                         Registered Company Name *
                       </label>
                       <input
@@ -1230,40 +1243,42 @@ export const LoginScreen: React.FC = () => {
                         required
                         value={regCompanyName}
                         onChange={(e) => setRegCompanyName(e.target.value)}
+                        onFocus={handleInputFocus}
                         placeholder="e.g. Your Registered Company Pvt Ltd"
-                        className="ym-auth-input px-3.5 py-2"
+                        className="ym-auth-input px-3.5 py-2.5"
                       />
                     </div>
                     <div>
-                      <label
-                        htmlFor="ym-reg-cin"
-                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                      >
+                      <label htmlFor="ym-reg-cin" className="ym-auth-label block mb-1">
                         Corporate Identification Number (CIN) or Reg *
                       </label>
                       <input
                         id="ym-reg-cin"
                         type="text"
                         required
+                        autoCapitalize="characters"
                         value={regCinNumber}
                         onChange={(e) => setRegCinNumber(e.target.value)}
+                        onFocus={handleInputFocus}
                         placeholder="e.g. U72900DL2022PTC394821"
-                        className="ym-auth-input px-3.5 py-2 font-mono"
+                        className="ym-auth-input px-3.5 py-2.5 font-mono"
                       />
                     </div>
                   </div>
                 )}
 
                 {/* Terms Acceptance */}
-                <div className="pt-1">
-                  <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer leading-relaxed">
-                    <input
-                      type="checkbox"
-                      checked={agreeTerms}
-                      onChange={(e) => setAgreeTerms(e.target.checked)}
-                      className="mt-0.5 w-4 h-4 rounded-sm border-slate-300 dark:border-slate-600 text-[#FF7A00] focus:ring-[#FF7A00] accent-[#FF7A00] cursor-pointer shrink-0"
-                    />
-                    <span>
+                <div className="pt-0.5">
+                  <label className="ym-auth-checkbox-row items-start">
+                    <span className="ym-auth-checkbox-hit -mt-1.5">
+                      <input
+                        type="checkbox"
+                        checked={agreeTerms}
+                        onChange={(e) => setAgreeTerms(e.target.checked)}
+                        className="ym-auth-checkbox"
+                      />
+                    </span>
+                    <span className="text-xs leading-relaxed py-1">
                       I agree to the{' '}
                       <button
                         type="button"
@@ -1271,7 +1286,7 @@ export const LoginScreen: React.FC = () => {
                           ev.preventDefault();
                           setLegalModal('terms');
                         }}
-                        className="text-[#FF7A00] font-semibold underline hover:text-[#E06900] cursor-pointer"
+                        className="text-[#f08a3c] font-semibold underline hover:text-[#e5732a] cursor-pointer"
                       >
                         Terms of Service
                       </button>{' '}
@@ -1282,7 +1297,7 @@ export const LoginScreen: React.FC = () => {
                           ev.preventDefault();
                           setLegalModal('privacy');
                         }}
-                        className="text-[#FF7A00] font-semibold underline hover:text-[#E06900] cursor-pointer"
+                        className="text-[#f08a3c] font-semibold underline hover:text-[#e5732a] cursor-pointer"
                       >
                         Privacy Policy
                       </button>{' '}
@@ -1294,8 +1309,8 @@ export const LoginScreen: React.FC = () => {
                 {/* Register Submit Button */}
                 <button
                   type="submit"
-                  disabled={isLoading || !agreeTerms}
-                  className="ym-auth-btn w-full mt-1 py-3 px-4 bg-[#FF7A00] hover:bg-[#E06900] text-white font-semibold text-sm rounded-xl shadow-md shadow-[#FF7A00]/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  disabled={isLoading || isGoogleLoading || !agreeTerms}
+                  className="ym-auth-btn ym-auth-primary-btn w-full mt-1 py-3 px-4 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {isLoading ? (
                     <>
@@ -1304,10 +1319,41 @@ export const LoginScreen: React.FC = () => {
                     </>
                   ) : (
                     <>
-                      <span>Create Account</span>
-                      <ArrowRight className="w-4 h-4" />
+                      <span>Create account</span>
+                      <ArrowRight className="w-4 h-4" aria-hidden="true" />
                     </>
                   )}
+                </button>
+
+                {/* Divider + Google Sign-Up */}
+                <div className="relative my-4">
+                  <div className="absolute inset-0 flex items-center">
+                    <div className="w-full ym-auth-divider-line" />
+                  </div>
+                  <div className="relative flex justify-center text-xs">
+                    <span className="ym-auth-divider-label px-3 font-medium">
+                      or continue with
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleGoogleSignInClick}
+                  disabled={isLoading || isGoogleLoading}
+                  className="ym-auth-btn ym-auth-google-btn w-full py-2.5 px-4 text-sm font-medium flex items-center justify-center gap-3 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  {isGoogleLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin text-[#f08a3c]" />
+                  ) : (
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                      <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+                      <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+                      <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+                      <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+                    </svg>
+                  )}
+                  <span>{isGoogleLoading ? 'Signing in with Google...' : 'Continue with Google'}</span>
                 </button>
               </form>
             )}
@@ -1316,25 +1362,27 @@ export const LoginScreen: React.FC = () => {
             {/* VIEW 3: FORGOT PASSWORD (EMAIL RESET LINK)           */}
             {/* ---------------------------------------------------- */}
             {mode === 'forgot' && (
-              <form onSubmit={handleForgotPasswordSubmit} className="space-y-4 ym-auth-panel-fade">
+              <form onSubmit={handleForgotPasswordSubmit} noValidate className="space-y-4 ym-auth-panel-fade">
                 <div>
-                  <label
-                    htmlFor="ym-forgot-email"
-                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
-                  >
-                    Registered Email Address
+                  <label htmlFor="ym-forgot-email" className="ym-auth-label block mb-1.5">
+                    Registered email address
                   </label>
                   <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                    <div className="ym-auth-input-icon absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
                       <Mail className="w-4 h-4" />
                     </div>
                     <input
                       id="ym-forgot-email"
                       type="email"
+                      inputMode="email"
+                      autoComplete="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={forgotEmail}
                       onChange={(e) => setForgotEmail(e.target.value)}
+                      onFocus={handleInputFocus}
                       placeholder="name@example.com"
-                      autoComplete="email"
                       required
                       className="ym-auth-input pl-10 pr-4 py-2.5"
                     />
@@ -1344,7 +1392,7 @@ export const LoginScreen: React.FC = () => {
                 <button
                   type="submit"
                   disabled={isLoading}
-                  className="ym-auth-btn w-full py-3 px-4 bg-[#FF7A00] hover:bg-[#E06900] text-white font-semibold text-sm rounded-xl shadow-md shadow-[#FF7A00]/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="ym-auth-btn ym-auth-primary-btn w-full py-3 px-4 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {isLoading ? (
                     <>
@@ -1353,8 +1401,8 @@ export const LoginScreen: React.FC = () => {
                     </>
                   ) : (
                     <>
-                      <span>Send Password Reset Link</span>
-                      <ArrowRight className="w-4 h-4" />
+                      <span>Send password reset link</span>
+                      <ArrowRight className="w-4 h-4" aria-hidden="true" />
                     </>
                   )}
                 </button>
@@ -1366,7 +1414,7 @@ export const LoginScreen: React.FC = () => {
                     setErrorInfo(null);
                     setSuccessMessage(null);
                   }}
-                  className="ym-auth-btn ym-auth-secondary-btn w-full py-2.5 px-4 text-xs sm:text-sm font-semibold rounded-xl transition-colors cursor-pointer"
+                  className="ym-auth-btn ym-auth-secondary-btn w-full py-2.5 px-4 text-sm font-semibold transition-colors cursor-pointer"
                 >
                   Back to Sign In
                 </button>
@@ -1374,8 +1422,8 @@ export const LoginScreen: React.FC = () => {
             )}
 
             {/* Security Guarantee Footer */}
-            <div className="mt-6 pt-4 ym-auth-divider-line flex items-center justify-center gap-2 text-[11px] text-slate-500">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+            <div className="ym-auth-security-note mt-6 pt-4 flex items-center justify-center gap-2 text-xs">
+              <ShieldCheck className="ym-auth-alert-success-icon w-4 h-4 shrink-0" />
               <span>Protected by Firebase Authentication</span>
             </div>
           </div>
@@ -1395,14 +1443,14 @@ export const LoginScreen: React.FC = () => {
             onClick={(e) => e.stopPropagation()}
             className="ym-auth-modal rounded-2xl max-w-md w-full p-6 text-xs sm:text-sm space-y-4 shadow-2xl"
           >
-            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-              <h3 id="ym-legal-title" className="text-base font-bold text-slate-900">
+            <div className="flex items-center justify-between ym-auth-divider-line border-t-0 border-b pb-3">
+              <h3 id="ym-legal-title" className="ym-auth-heading text-base">
                 {legalModal === 'terms' ? 'YuvaMitraa Terms of Service' : 'YuvaMitraa Privacy Policy'}
               </h3>
               <button
                 type="button"
                 onClick={() => setLegalModal(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 cursor-pointer rounded-lg"
+                className="ym-auth-icon-btn -mr-2"
                 aria-label="Close dialog"
               >
                 <X className="w-4 h-4" />
@@ -1421,7 +1469,7 @@ export const LoginScreen: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setLegalModal(null)}
-                className="px-4 py-2 rounded-xl bg-[#FF7A00] hover:bg-[#E06900] text-white text-xs sm:text-sm font-semibold cursor-pointer transition-colors"
+                className="ym-auth-btn ym-auth-primary-btn px-5 text-xs sm:text-sm font-semibold cursor-pointer"
               >
                 Close
               </button>

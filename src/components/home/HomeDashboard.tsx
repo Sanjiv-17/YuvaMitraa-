@@ -15,7 +15,8 @@ import {
   CheckCircle2,
   Circle,
   Calendar,
-  TrendingUp
+  TrendingUp,
+  GraduationCap
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { DailyGoalCard } from './DailyGoalCard';
@@ -214,6 +215,61 @@ export const HomeDashboard: React.FC = () => {
             >
               <FileText className="w-4 h-4" />
               <span>Smart Resume Review</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Student Mode & AI Personalized Career Guidance Quick-Launch Banners */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="rounded-2xl bg-gradient-to-r from-blue-700 via-indigo-700 to-purple-700 text-white p-5 flex flex-col justify-between gap-4">
+          <div className="flex items-start gap-3.5">
+            <div className="w-11 h-11 rounded-xl bg-white/15 border border-white/20 flex items-center justify-center shrink-0">
+              <GraduationCap className="w-6 h-6 text-white" />
+            </div>
+            <div className="space-y-0.5">
+              <h2 className="text-sm sm:text-base font-bold text-white">
+                Student Mode — AI Hackathon &amp; Project Assistant
+              </h2>
+              <p className="text-xs text-blue-100 leading-relaxed">
+                Find live verified hackathons, get 5 personalized engineering projects, generate unique ideas, and build week-by-week roadmaps.
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => setActiveTab('student-mode')}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-white text-blue-800 hover:bg-blue-50 font-semibold text-xs sm:text-sm transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span>Open Student Mode</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 flex flex-col justify-between gap-4">
+          <div className="flex items-start gap-3.5">
+            <div className="w-11 h-11 rounded-xl bg-orange-50 dark:bg-orange-950/60 border border-orange-200 dark:border-orange-900 flex items-center justify-center shrink-0">
+              <Compass className="w-6 h-6 text-[#FF7A00]" />
+            </div>
+            <div className="space-y-0.5">
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                AI Personalized Career Guidance
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Analyze your skills and interests, pick tailored career paths, close missing skill gaps with real courses, track your roadmap, and prep for interviews.
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => setActiveTab('career-guidance')}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#FF7A00] hover:bg-[#E06900] text-white font-semibold text-xs sm:text-sm transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span>Open Career Guidance</span>
+              <ArrowRight className="w-4 h-4" />
             </button>
           </div>
         </div>

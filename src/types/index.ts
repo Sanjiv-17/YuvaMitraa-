@@ -321,13 +321,10 @@ export interface NotificationItem {
 }
 
 export interface EligibilityResult {
-  matchScore: number;
-  status: 'Eligible' | 'Partially Eligible' | 'Not Eligible';
-  summary: string;
-  matchedSkills: string[];
-  missingSkills: string[];
-  suggestions: string[];
-  recommendedCourseKeywords: string[];
+  matchPercentage: number;
+  matchingSkills: string[];
+  skillGaps: string[];
+  recommendedCourseIds: string[];
 }
 
 export interface ReportedJob {
@@ -502,6 +499,14 @@ export interface ResumeExtractedProfile {
   experience: string[];
 }
 
+export interface ResumeJobSuitability {
+  verdict: 'Suitable' | 'Partially Suitable' | 'Not Yet Suitable';
+  matchScore: number;
+  whySuitableOrNot: string;
+  missingQualifications: string[];
+  skillsToImprove: string[];
+}
+
 export interface ResumeAnalysisResult {
   atsScore: number;
   overallVerdict: string;
@@ -509,9 +514,14 @@ export interface ResumeAnalysisResult {
   contentScore: number;
   strengths: string[];
   improvements: string[];
+  technicalSkills?: string[];
+  softSkills?: string[];
+  weakSkills?: string[];
   missingKeywords: string[];
   rewrittenHeadline: string;
   extractedProfile?: ResumeExtractedProfile;
+  jobSuitability?: ResumeJobSuitability | null;
 }
+
 
 

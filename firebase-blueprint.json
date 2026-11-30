@@ -176,7 +176,60 @@
         },
         "photoUrl": {
           "type": "string",
+          "maxLength": 4096,
           "description": "Profile avatar URL"
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional legacy user identifier matching uid"
+        },
+        "collegeId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional linked institution identifier"
+        },
+        "adminLevel": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Admin privilege tier (admin-only)"
+        },
+        "isVerified": {
+          "type": "boolean",
+          "description": "Account verification flag (admin-only)"
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["pending", "verified", "rejected"],
+          "description": "Verification workflow status (admin-only)"
+        },
+        "verificationEvidence": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Verification reference metadata (admin-only)"
+        },
+        "coordinates": {
+          "type": "object",
+          "description": "Optional geographic coordinates"
+        },
+        "resumeText": {
+          "type": "string",
+          "maxLength": 150000,
+          "description": "Optional legacy inline resume text"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional legacy display name"
+        },
+        "provider": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Optional sign-in provider metadata"
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "description": "Optional last sign-in timestamp"
         },
         "streakDays": {
           "type": "number",
@@ -204,7 +257,7 @@
         },
         "createdAt": {
           "type": "string",
-          "description": "ISO timestamp of account registration"
+          "description": "ISO timestamp or Firestore timestamp of account registration"
         },
         "updatedAt": {
           "type": "string",
@@ -444,6 +497,150 @@
         }
       },
       "required": ["id", "userId", "certificateCode", "studentName", "courseTitle", "issueDate"]
+    },
+    "MentorChatSession": {
+      "title": "MentorChatSession",
+      "description": "Private AI Career Mentor conversation history isolated per authenticated user at users/{uid}/mentorChats/{sessionId}",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Unique chat session ID"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Owner Firebase Authentication UID"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "Short conversation title"
+        },
+        "language": {
+          "type": "string",
+          "enum": ["English", "Kannada", "Hindi", "Tamil", "Telugu", "Marathi"],
+          "description": "Selected mentor conversation language"
+        },
+        "focusMode": {
+          "type": "string",
+          "enum": ["guidance", "resume", "interview", "communication", "career-path"],
+          "description": "Active mentor mode"
+        },
+        "messages": {
+          "type": "array",
+          "description": "Ordered user and AI Career Mentor messages (capped at 60 messages)"
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when conversation started"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Firestore serverTimestamp() of last message in this session"
+        }
+      },
+      "required": ["id", "userId", "title", "language", "messages", "createdAt", "updatedAt"]
+    },
+    "StudentModeWorkspace": {
+      "title": "StudentModeWorkspace",
+      "description": "Private Student Mode saved projects, task progress, and bookmarked hackathons isolated per authenticated user at users/{uid}/studentMode/workspace",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Owner Firebase Authentication UID"
+        },
+        "savedProjects": {
+          "type": "array",
+          "description": "Saved engineering projects with roadmaps, statuses, and completed task IDs (capped at 30)"
+        },
+        "savedHackathons": {
+          "type": "array",
+          "description": "Saved verified hackathons with registration URLs (capped at 40)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Firestore serverTimestamp() of last workspace update"
+        }
+      },
+      "required": ["userId", "savedProjects", "savedHackathons", "updatedAt"]
+    },
+    "StudentModeHistory": {
+      "title": "StudentModeHistory",
+      "description": "Private Student Mode previously generated AI project recommendation batches at users/{uid}/studentMode/history",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Owner Firebase Authentication UID"
+        },
+        "recommendationHistory": {
+          "type": "array",
+          "description": "Recent personalized recommendation sessions (capped at 10)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Firestore serverTimestamp() of last history update"
+        }
+      },
+      "required": ["userId", "recommendationHistory", "updatedAt"]
+    },
+    "CareerGuidanceProfile": {
+      "title": "CareerGuidanceProfile",
+      "description": "Strictly private AI Personalized Career Guidance state, selected career path, roadmap progress, learned skills, and practiced interview questions at users/{uid}/careerGuidance/profile",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Owner Firebase Authentication UID"
+        },
+        "profileSignature": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Deterministic signature of the student profile used to detect profile updates"
+        },
+        "selectedCareerId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "ID of the student's chosen career path"
+        },
+        "selectedCareerTitle": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Title of the student's chosen career path"
+        },
+        "completedTaskIds": {
+          "type": "array",
+          "description": "Completed roadmap task IDs (capped at 120)"
+        },
+        "learnedSkills": {
+          "type": "array",
+          "description": "Missing skills marked as learned by the student (capped at 80)"
+        },
+        "practicedQuestionIds": {
+          "type": "array",
+          "description": "Practiced interview question IDs (capped at 120)"
+        },
+        "analysis": {
+          "type": "object",
+          "description": "Cached personalized profile analysis and recommended career paths"
+        },
+        "careerPlansById": {
+          "type": "object",
+          "description": "Cached career roadmaps, courses, and interview prep keyed by career ID"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Firestore serverTimestamp() of last Career Guidance update"
+        }
+      },
+      "required": ["userId", "profileSignature", "completedTaskIds", "learnedSkills", "practicedQuestionIds", "updatedAt"]
     }
   },
   "firestore": {
@@ -462,6 +659,18 @@
     "/users/{userId}/certificates/{certificateId}": {
       "schema": "UserCertificate",
       "description": "Private earned and uploaded certificates strictly isolated per user UID"
+    },
+    "/users/{userId}/mentorChats/{sessionId}": {
+      "schema": "MentorChatSession",
+      "description": "Private AI Career Mentor conversations strictly isolated per user UID"
+    },
+    "/users/{userId}/studentMode/{docId}": {
+      "schema": "StudentModeWorkspace",
+      "description": "Private Student Mode saved projects, hackathons, task tracking ('workspace') and recommendation history ('history') isolated per user UID"
+    },
+    "/users/{userId}/careerGuidance/{docId}": {
+      "schema": "CareerGuidanceProfile",
+      "description": "Strictly private AI Personalized Career Guidance state ('profile') isolated per user UID"
     },
     "/admins/{adminId}": {
       "schema": "User",

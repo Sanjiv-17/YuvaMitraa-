@@ -18,6 +18,8 @@ const AdminDashboard = lazy(() => import('./components/admin/AdminDashboard').th
 const RecruiterPortal = lazy(() => import('./components/recruiter/RecruiterPortal').then((m) => ({ default: m.RecruiterPortal })));
 const CollegePortal = lazy(() => import('./components/college/CollegePortal').then((m) => ({ default: m.CollegePortal })));
 const AdminLoginScreen = lazy(() => import('./components/auth/AdminLoginScreen').then((m) => ({ default: m.AdminLoginScreen })));
+const StudentModeHub = lazy(() => import('./components/student-mode/StudentModeHub').then((m) => ({ default: m.StudentModeHub })));
+const CareerGuidanceHub = lazy(() => import('./components/career-guidance/CareerGuidanceHub').then((m) => ({ default: m.CareerGuidanceHub })));
 
 const RouteFallback: React.FC = () => (
   <div className="flex flex-col items-center justify-center py-20 gap-3 text-slate-500">
@@ -35,6 +37,12 @@ const MainScreenContent: React.FC = () => {
     }
     if (activeTab === 'home') {
       return <HomeDashboard />;
+    }
+    if (activeTab === 'student-mode') {
+      return <StudentModeHub />;
+    }
+    if (activeTab === 'career-guidance') {
+      return <CareerGuidanceHub />;
     }
     if (activeTab === 'learn' || activeTab === 'courses' || activeTab === 'course-player' || activeTab === 'certificates') {
       const sub = activeTab === 'certificates' ? 'certificates' : (activeTab === 'course-player' ? 'player' : 'catalog');
@@ -89,6 +97,8 @@ const AppContent: React.FC = () => {
       import('./components/opportunities/OpportunitiesSection').catch(() => {});
       import('./components/learn/LearnSection').catch(() => {});
       import('./components/assistant/AIAssistantSection').catch(() => {});
+      import('./components/student-mode/StudentModeHub').catch(() => {});
+      import('./components/career-guidance/CareerGuidanceHub').catch(() => {});
       import('./components/profile/ProfilePage').catch(() => {});
     }, 450);
     return () => clearTimeout(timer);
