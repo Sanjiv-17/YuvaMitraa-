@@ -3,11 +3,11 @@ import { auth } from './firebase';
 
 const inflightGetRequests = new Map<string, Promise<any>>();
 
-async function getAiAuthHeaders(): Promise<Record<string, string>> {
+async function getAiAuthHeaders(forceRefresh: boolean = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   try {
     if (auth.currentUser) {
-      const idToken = await auth.currentUser.getIdToken();
+      const idToken = await auth.currentUser.getIdToken(forceRefresh);
       if (idToken) {
         headers['Authorization'] = `Bearer ${idToken}`;
         return headers;
@@ -25,6 +25,36 @@ async function getAiAuthHeaders(): Promise<Record<string, string>> {
     // ignore storage errors
   }
   return headers;
+}
+
+async function postWithAiAuthRetry(
+  url: string,
+  body: Record<string, any>,
+  timeoutMs: number = 55000
+): Promise<Response> {
+  const headers = await getAiAuthHeaders(false);
+  let res = await fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    },
+    timeoutMs
+  );
+  if (res.status === 401 && auth.currentUser) {
+    const freshHeaders = await getAiAuthHeaders(true);
+    res = await fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: freshHeaders,
+        body: JSON.stringify(body),
+      },
+      timeoutMs
+    );
+  }
+  return res;
 }
 
 async function fetchWithTimeout(
@@ -84,33 +114,27 @@ export async function checkEligibility(
   candidate: UserProfile,
   courses: EligibilityCourseInput[]
 ): Promise<EligibilityResult> {
-  const headers = await getAiAuthHeaders();
-  const educationSummary = [candidate.education, candidate.course, candidate.branch]
-    .map((v) => String(v || '').trim())
+  const educationSummary = [
+    candidate.education?.degree || candidate.course,
+    candidate.education?.branch || candidate.branch,
+    candidate.education?.college || candidate.collegeName,
+    candidate.education?.year || candidate.yearOfStudy,
+  ]
     .filter(Boolean)
-    .join(' - ');
+    .join(', ');
 
   const profilePayload = {
-    skills: Array.from(
-      new Set([
-        ...(candidate.skills || []),
-        ...(candidate.nonTechnicalSkills || []),
-      ])
-    ).filter(Boolean),
-    education: educationSummary,
-    interests: (candidate.interests || []).filter(Boolean),
+    skills: Array.isArray(candidate.skills) ? candidate.skills : [],
+    education: educationSummary || candidate.course || '',
+    interests: Array.isArray(candidate.interests) ? candidate.interests : [],
   };
 
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/eligibility',
     {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        opportunity,
-        profile: profilePayload,
-        courses,
-      }),
+      opportunity,
+      profile: profilePayload,
+      courses,
     },
     55000
   );
@@ -191,24 +215,19 @@ export async function askStudyAssistantDetailed(
   focusMode: MentorFocusMode = 'guidance',
   options?: AskStudyAssistantOptions
 ): Promise<AIChatResponse> {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/chat',
     {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        message,
-        history,
-        language,
-        userContext,
-        focusMode,
-        difficulty: options?.difficulty,
-        availableCourses: options?.availableCourses,
-        selectedOpportunity: options?.selectedOpportunity,
-        attachedResumeText: options?.attachedResumeText,
-        attachedResumeFileName: options?.attachedResumeFileName,
-      }),
+      message,
+      history,
+      language,
+      userContext,
+      focusMode,
+      difficulty: options?.difficulty,
+      availableCourses: options?.availableCourses,
+      selectedOpportunity: options?.selectedOpportunity,
+      attachedResumeText: options?.attachedResumeText,
+      attachedResumeFileName: options?.attachedResumeFileName,
     },
     55000
   );
@@ -231,14 +250,9 @@ export async function askStudyAssistant(
 
 export async function requestTtsAudio(text: string, language: string = 'English'): Promise<{ audioBase64?: string; useClientSynthesis?: boolean; format?: string }> {
   try {
-    const headers = await getAiAuthHeaders();
-    const res = await fetchWithTimeout(
+    const res = await postWithAiAuthRetry(
       '/api/ai/tts',
-      {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ text, language }),
-      },
+      { text, language },
       35000
     );
     if (!res.ok) return { useClientSynthesis: true };
@@ -249,14 +263,9 @@ export async function requestTtsAudio(text: string, language: string = 'English'
 }
 
 export async function transcribeAudioApi(audioBase64: string, mimeType: string = 'audio/webm', language: string = 'English'): Promise<string> {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/transcribe',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ audioBase64, mimeType, language }),
-    },
+    { audioBase64, mimeType, language },
     35000
   );
   const data = await res.json().catch(() => ({}));
@@ -279,14 +288,9 @@ export async function reviewResumeWithATS(
     description?: string;
   } | null
 ) {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/resume-review',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ resumeText, targetRole, selectedJob: selectedJob || null }),
-    },
+    { resumeText, targetRole, selectedJob: selectedJob || null },
     55000
   );
   const data = await res.json().catch(() => ({}));
@@ -297,14 +301,9 @@ export async function reviewResumeWithATS(
 }
 
 export async function generateResumeFromProfile(userProfile: any, targetRole: string = 'Software Intern') {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/resume-generate',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ userProfile, targetRole }),
-    },
+    { userProfile, targetRole },
     55000
   );
   const data = await res.json().catch(() => ({}));
@@ -315,14 +314,9 @@ export async function generateResumeFromProfile(userProfile: any, targetRole: st
 }
 
 export async function enhanceResumeBullet(bulletPoint: string, targetRole: string = 'Software Intern') {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/resume-enhance',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ bulletPoint, targetRole }),
-    },
+    { bulletPoint, targetRole },
     55000
   );
   const data = await res.json().catch(() => ({}));
@@ -341,14 +335,9 @@ export async function practiceMockInterview(
   difficulty: MentorDifficulty = 'Intermediate',
   userContext?: Partial<UserProfile>
 ) {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/mock-interview',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ role, question, answer, stage, language, difficulty, userContext }),
-    },
+    { role, question, answer, stage, language, difficulty, userContext },
     55000
   );
   const data = await res.json().catch(() => ({}));
@@ -366,14 +355,9 @@ export async function generateInterviewQuestion(
   difficulty: MentorDifficulty = 'Intermediate',
   userContext?: Partial<UserProfile>
 ) {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/interview-question',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ role, stage, questionNumber, language, difficulty, userContext }),
-    },
+    { role, stage, questionNumber, language, difficulty, userContext },
     55000
   );
   const data = await res.json().catch(() => ({}));
@@ -390,14 +374,9 @@ export async function generateCareerRoadmap(
   userContext?: Partial<UserProfile>,
   availableCourses?: Array<{ id?: string; title: string }>
 ) {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/roadmap',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ careerGoal, currentLevel, language, userContext, availableCourses }),
-    },
+    { careerGoal, currentLevel, language, userContext, availableCourses },
     55000
   );
   const data = await res.json().catch(() => ({}));
@@ -415,20 +394,15 @@ export async function generatePersonalizedLearningPlan(
   availableCourses?: Array<{ id?: string; title: string }>,
   userContext?: Partial<UserProfile>
 ) {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/learning-plan',
     {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        targetSkillOrRole,
-        weeklyHours,
-        language,
-        userSkills,
-        availableCourses,
-        userContext,
-      }),
+      targetSkillOrRole,
+      weeklyHours,
+      language,
+      userSkills,
+      availableCourses,
+      userContext,
     },
     55000
   );
@@ -440,14 +414,9 @@ export async function generatePersonalizedLearningPlan(
 }
 
 export async function fetchPersonalizedRecommendations(studentProfile: any) {
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/external/recommendations',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ studentProfile }),
-    },
+    { studentProfile },
     30000
   );
   const data = await res.json().catch(() => ({}));
@@ -459,14 +428,9 @@ export async function fetchPersonalizedRecommendations(studentProfile: any) {
 
 export async function translateText(text: string, targetLanguage: string): Promise<string> {
   if (!text || targetLanguage === 'English') return text;
-  const headers = await getAiAuthHeaders();
-  const res = await fetchWithTimeout(
+  const res = await postWithAiAuthRetry(
     '/api/ai/translate',
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ text, targetLanguage }),
-    },
+    { text, targetLanguage },
     45000
   );
   const data = await res.json().catch(() => ({}));

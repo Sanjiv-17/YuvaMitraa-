@@ -75,11 +75,11 @@ try {
 let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
 let inflightCertsPromise: Promise<Record<string, string>> | null = null;
 
-async function getGooglePublicCerts(): Promise<Record<string, string>> {
-  if (cachedGoogleCerts && Date.now() < cachedGoogleCerts.expiresAt) {
+async function getGooglePublicCerts(forceRefresh: boolean = false): Promise<Record<string, string>> {
+  if (!forceRefresh && cachedGoogleCerts && Date.now() < cachedGoogleCerts.expiresAt) {
     return cachedGoogleCerts.certs;
   }
-  if (inflightCertsPromise) {
+  if (!forceRefresh && inflightCertsPromise) {
     return inflightCertsPromise;
   }
   inflightCertsPromise = (async () => {
@@ -144,8 +144,12 @@ async function verifyFirebaseIdToken(idToken: string): Promise<Record<string, an
   if (header.alg !== 'RS256' || !header.kid) {
     throw new Error('Invalid Firebase token header.');
   }
-  const certs = await getGooglePublicCerts();
-  const cert = certs[header.kid];
+  let certs = await getGooglePublicCerts(false);
+  let cert = certs[header.kid];
+  if (!cert) {
+    certs = await getGooglePublicCerts(true);
+    cert = certs[header.kid];
+  }
   if (!cert) {
     throw new Error('Firebase token signing key not recognized.');
   }
@@ -167,7 +171,7 @@ async function verifyFirebaseIdToken(idToken: string): Promise<Record<string, an
   if (!payload.sub || typeof payload.sub !== 'string') {
     throw new Error('Firebase token subject missing.');
   }
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec - 60) {
     throw new Error('Firebase ID token has expired.');
   }
   return { ...payload, uid: payload.sub };

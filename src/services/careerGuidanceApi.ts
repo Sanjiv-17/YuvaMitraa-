@@ -9,13 +9,13 @@ import {
 } from '../types/careerGuidance';
 import { auth } from './firebase';
 
-async function buildAuthHeaders(): Promise<Record<string, string>> {
+async function buildAuthHeaders(forceRefresh: boolean = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
   try {
     if (auth.currentUser) {
-      const idToken = await auth.currentUser.getIdToken();
+      const idToken = await auth.currentUser.getIdToken(forceRefresh);
       if (idToken) {
         headers.Authorization = `Bearer ${idToken}`;
         return headers;
@@ -29,6 +29,44 @@ async function buildAuthHeaders(): Promise<Record<string, string>> {
     headers.Authorization = `Bearer ${saved}`;
   }
   return headers;
+}
+
+async function postCareerGuidance<T>(
+  url: string,
+  body: Record<string, any>,
+  fallbackError: string,
+  timeoutMs: number = 60000
+): Promise<T> {
+  const send = async (forceRefresh: boolean): Promise<Response> => {
+    const headers = await buildAuthHeaders(forceRefresh);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    try {
+      return await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error('The request timed out. Please try again.');
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  let res = await send(false);
+  if (res.status === 401 && auth.currentUser) {
+    res = await send(true);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || fallbackError);
+  }
+  return data as T;
 }
 
 /**
@@ -106,20 +144,14 @@ export async function analyzeStudentCareerProfileApi(
   courses: Course[],
   language: string = 'English'
 ): Promise<CareerProfileAnalysis> {
-  const headers = await buildAuthHeaders();
-  const res = await fetch('/api/career-guidance/analyze', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
+  return postCareerGuidance<CareerProfileAnalysis>(
+    '/api/career-guidance/analyze',
+    {
       profile: buildSanitizedGuidanceProfilePayload(user, courses),
       language,
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || 'Could not analyze your career profile right now.');
-  }
-  return data as CareerProfileAnalysis;
+    },
+    'Could not analyze your career profile right now.'
+  );
 }
 
 export async function generateSelectedCareerPlanApi(
@@ -128,11 +160,9 @@ export async function generateSelectedCareerPlanApi(
   courses: Course[],
   language: string = 'English'
 ): Promise<SelectedCareerPlan> {
-  const headers = await buildAuthHeaders();
-  const res = await fetch('/api/career-guidance/career-plan', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
+  return postCareerGuidance<SelectedCareerPlan>(
+    '/api/career-guidance/career-plan',
+    {
       profile: buildSanitizedGuidanceProfilePayload(user, courses),
       selectedCareer: {
         id: selectedCareer.id,
@@ -152,13 +182,9 @@ export async function generateSelectedCareerPlanApi(
         description: (c.description || '').slice(0, 220),
       })),
       language,
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || 'Could not generate your personalized career plan.');
-  }
-  return data as SelectedCareerPlan;
+    },
+    'Could not generate your personalized career plan.'
+  );
 }
 
 export async function generateCareerInterviewQuestionsApi(
@@ -168,22 +194,17 @@ export async function generateCareerInterviewQuestionsApi(
   category: 'All' | 'Technical' | 'Project Deep-Dive' | 'Behavioral' = 'All',
   difficulty: 'Beginner' | 'Intermediate' | 'Advanced' = 'Intermediate'
 ): Promise<CareerInterviewQuestion[]> {
-  const headers = await buildAuthHeaders();
-  const res = await fetch('/api/career-guidance/interview-prep', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
+  const data = await postCareerGuidance<{ questions?: CareerInterviewQuestion[] }>(
+    '/api/career-guidance/interview-prep',
+    {
       profile: buildSanitizedGuidanceProfilePayload(user, courses),
       careerTitle: selectedCareerTitle,
       category,
       difficulty,
-    }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error || 'Could not generate tailored interview questions.');
-  }
-  return Array.isArray(data?.questions) ? (data.questions as CareerInterviewQuestion[]) : [];
+    },
+    'Could not generate tailored interview questions.'
+  );
+  return Array.isArray(data?.questions) ? data.questions : [];
 }
 
 function normalizeText(value: string): string {

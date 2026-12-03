@@ -12,11 +12,11 @@ import {
   StudentProjectIdea,
 } from '../types/studentMode';
 
-async function getStudentModeAuthHeaders(): Promise<Record<string, string>> {
+async function getStudentModeAuthHeaders(forceRefresh: boolean = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   try {
     if (auth.currentUser) {
-      const idToken = await auth.currentUser.getIdToken();
+      const idToken = await auth.currentUser.getIdToken(forceRefresh);
       if (idToken) {
         headers['Authorization'] = `Bearer ${idToken}`;
         return headers;
@@ -37,30 +37,36 @@ async function getStudentModeAuthHeaders(): Promise<Record<string, string>> {
 }
 
 async function postStudentMode<T>(path: string, body: Record<string, any>, timeoutMs: number = 60000): Promise<T> {
-  const headers = await getStudentModeAuthHeaders();
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  const send = async (forceRefresh: boolean): Promise<Response> => {
+    const headers = await getStudentModeAuthHeaders(forceRefresh);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    try {
+      return await fetch(path, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        throw new Error('The request timed out. Please check your connection and try again.');
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
 
-  try {
-    const res = await fetch(path, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data?.error || `Request failed (${res.status}). Please try again.`);
-    }
-    return data as T;
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      throw new Error('The request timed out. Please check your connection and try again.');
-    }
-    throw err;
-  } finally {
-    if (timer) clearTimeout(timer);
+  let res = await send(false);
+  if (res.status === 401 && auth.currentUser) {
+    res = await send(true);
   }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Request failed (${res.status}). Please try again.`);
+  }
+  return data as T;
 }
 
 export function fetchLiveHackathons(params: {

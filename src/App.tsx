@@ -7,6 +7,7 @@ import { BottomNav } from './components/common/BottomNav';
 import { JobDetailModal } from './components/jobs/JobDetailModal';
 import { SettingsModal } from './components/settings/SettingsModal';
 import { LoginScreen } from './components/auth/LoginScreen';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
 
 const HomeDashboard = lazy(() => import('./components/home/HomeDashboard').then((m) => ({ default: m.HomeDashboard })));
 const ExperiencedDashboard = lazy(() => import('./components/experienced/ExperiencedDashboard').then((m) => ({ default: m.ExperiencedDashboard })));
@@ -71,7 +72,11 @@ const MainScreenContent: React.FC = () => {
     return <HomeDashboard />;
   };
 
-  return <Suspense fallback={<RouteFallback />}>{renderSection()}</Suspense>;
+  return (
+    <ErrorBoundary fallbackTitle="This section encountered an issue">
+      <Suspense fallback={<RouteFallback />}>{renderSection()}</Suspense>
+    </ErrorBoundary>
+  );
 };
 
 const AppContent: React.FC = () => {
@@ -297,8 +302,10 @@ const AppContent: React.FC = () => {
 
 export default function App() {
   return (
-    <AppProvider>
-      <AppContent />
-    </AppProvider>
+    <ErrorBoundary fallbackTitle="YuvaMitraa encountered an unexpected error">
+      <AppProvider>
+        <AppContent />
+      </AppProvider>
+    </ErrorBoundary>
   );
 }
